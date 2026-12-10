@@ -1,3 +1,4 @@
+#if SR_HDRP
 using System;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
@@ -7,113 +8,76 @@ using UnityEngine.Rendering.HighDefinition;
 namespace Trive.Rendering
 {
 	/// <summary>
-	/// HDRP custom pass that renders the stochastic screen space reflections.
+	/// HDRP custom pass that renders the stochastic screen space reflections. Inject it at
+	/// <see cref="CustomPassInjectionPoint.BeforeTransparent"/> on cameras that render the deferred lit shader mode (it reads
+	/// HDRP's normal buffer) without MSAA.
 	///
-	/// The pass has to be injected at <see cref="CustomPassInjectionPoint.BeforeTransparent"/> on a
-	/// camera that renders with the deferred lit shader mode and with MSAA disabled, because it needs
-	/// the normal buffer, the motion vectors and a non multisampled color buffer.
-	///
-	/// Unlike the post processing v2 version that removed the cubemap reflection from the scene color,
-	/// HDRP has no separable reflection buffer, so the reflections are added on top of the scene color.
+	/// <c>StochasticReflectionsHDRP.compute</c> turns HDRP's buffers into the plain inputs of the shared compute
+	/// (<see cref="StochasticReflectionsCompute"/>, the same kernels as the URP feature): raw depth, world normals, specular
+	/// F0 (from each material with <c>StochasticSpecHDRP.shader</c>, or 0.04) + smoothness, and a colour copy. The composite
+	/// (<c>StochasticSSR.shader</c>) adds the reflection on top of HDRP's lighting: HDRP has no separable reflection buffer,
+	/// so its probes are not swapped out where the rays hit (the URP version does that).
 	/// </summary>
 	[Serializable]
 	public sealed class StochasticReflectionsPass : CustomPass
 	{
-		const int kKernelSize = 16;
-		const int kMaxMinZLevels = 7;
-		const int kMaxLods = 12;
-		const int kCopyPass = 0;
-		const int kCombinePass = 1;
+		ComputeShader m_Compute;
+		ComputeShader m_Decode;
+		Shader m_SpecShader;
+		Shader m_MaskShader;
+		Material m_Material;
+		int m_DecodeKernel;
+		int m_CopyKernel;
+		LocalKeyword m_ArrayKeyword;
+		bool m_Initialized;
+
+		RTHandle m_Depth, m_Normals, m_Spec, m_Color, m_SpecDraw, m_PrevColor, m_MaskDraw;
+		RTHandle m_HiZ, m_Pyramid, m_LightZ, m_Rays, m_RaysExtra, m_Resolve, m_ResolveDist, m_Median, m_Spatial;
+
+		readonly StochasticReflectionsHistories m_History = new StochasticReflectionsHistories();
+		readonly StochasticReflectionsSettings m_Settings = new StochasticReflectionsSettings();
+		readonly StochasticReflectionsFrame m_Frame = new StochasticReflectionsFrame();
+
+		/// <summary>Whether the last Game-camera frame reflected TAA's previous image (<see cref="StochasticReflectionsSettings.previousFrameColor"/>).</summary>
+		public bool UsedPreviousFrameColor { get; private set; }
+
+		static readonly ProfilingSampler s_Sampler = new ProfilingSampler("Stochastic Reflections");
+		static readonly ProfilingSampler s_Inputs = new ProfilingSampler("SSR Inputs");
 
 		static class IDs
 		{
-			// Textures
-			public static readonly int SceneColor = Shader.PropertyToID("_SRSceneColor");
-			public static readonly int SceneColorSource = Shader.PropertyToID("_SRSceneColorSource");
-			public static readonly int NormalBuffer = Shader.PropertyToID("_SRNormalBuffer");
-			public static readonly int DepthTexture = Shader.PropertyToID("_SRDepthTexture");
-			public static readonly int MotionVectors = Shader.PropertyToID("_SRMotionVectors");
-			public static readonly int DepthPyramid = Shader.PropertyToID("_SRDepthPyramid");
-			public static readonly int Noise = Shader.PropertyToID("_SRNoise");
-			public static readonly int PreviousTemporal = Shader.PropertyToID("_SRPreviousTemporal");
-			public static readonly int RayCast = Shader.PropertyToID("_SRRayCast");
-			public static readonly int RayCastMask = Shader.PropertyToID("_SRRayCastMask");
-			public static readonly int RayCastInput = Shader.PropertyToID("_SRRayCastInput");
-			public static readonly int RayCastMaskInput = Shader.PropertyToID("_SRRayCastMaskInput");
-			public static readonly int ResolveResult = Shader.PropertyToID("_SRResolveResult");
-			public static readonly int ResolveInput = Shader.PropertyToID("_SRResolveInput");
-			public static readonly int TemporalResult = Shader.PropertyToID("_SRTemporalResult");
-			public static readonly int BlurSource = Shader.PropertyToID("_SRBlurSource");
-			public static readonly int BlurDestination = Shader.PropertyToID("_SRBlurDestination");
-			public static readonly int ReflectionBuffer = Shader.PropertyToID("_SRReflectionBuffer");
-			public static readonly int DepthDestination = Shader.PropertyToID("_SRDepthDestination");
-			public static readonly int ColorSource = Shader.PropertyToID("_SRColorSource");
-			public static readonly int ColorDestination = Shader.PropertyToID("_SRColorDestination");
+			public static readonly int InDepth = Shader.PropertyToID("_SR_InDepth");
+			public static readonly int InNormal = Shader.PropertyToID("_SR_InNormal");
+			public static readonly int InColor = Shader.PropertyToID("_SR_InColor");
+			public static readonly int InSpec = Shader.PropertyToID("_SR_InSpec");
+			public static readonly int DepthOut = Shader.PropertyToID("_SR_DepthOut");
+			public static readonly int NormalsOut = Shader.PropertyToID("_SR_NormalsOut");
+			public static readonly int SpecOut = Shader.PropertyToID("_SR_SpecOut");
+			public static readonly int ColorCopyOut = Shader.PropertyToID("_SR_ColorCopyOut");
+			public static readonly int DecodeSize = Shader.PropertyToID("_SR_DecodeSize");
+			public static readonly int UseSpecDraw = Shader.PropertyToID("_SR_UseSpecDraw");
+			public static readonly int CopyIn = Shader.PropertyToID("_SR_CopyIn");
+			public static readonly int CopyOut = Shader.PropertyToID("_SR_CopyOut");
 
-			// Sizes and matrices
-			public static readonly int ScreenSize = Shader.PropertyToID("_SR_ScreenSize");
-			public static readonly int RayCastSize = Shader.PropertyToID("_SR_RayCastSize");
-			public static readonly int ResolveSize = Shader.PropertyToID("_SR_ResolveSize");
-			public static readonly int NoiseSize = Shader.PropertyToID("_SR_NoiseSize");
-			public static readonly int JitterSizeAndOffset = Shader.PropertyToID("_SRJitterSizeAndOffset");
-			public static readonly int ZBufferParams = Shader.PropertyToID("_SRZBufferParams");
-			public static readonly int DepthSize = Shader.PropertyToID("_SRDepthSize");
-			public static readonly int ColorSize = Shader.PropertyToID("_SRColorSize");
-			public static readonly int ProjMatrix = Shader.PropertyToID("_SRProjMatrix");
-			public static readonly int InvProjMatrix = Shader.PropertyToID("_SRInvProjMatrix");
-			public static readonly int ViewMatrix = Shader.PropertyToID("_SRViewMatrix");
-
-			// Settings
-			public static readonly int BRDFBias = Shader.PropertyToID("_SRBRDFBias");
-			public static readonly int Thickness = Shader.PropertyToID("_SRThickness");
-			public static readonly int EdgeFactor = Shader.PropertyToID("_SREdgeFactor");
-			public static readonly int SmoothnessRange = Shader.PropertyToID("_SRSmoothnessRange");
-			public static readonly int TResponseMin = Shader.PropertyToID("_SRTResponseMin");
-			public static readonly int TResponseMax = Shader.PropertyToID("_SRTResponseMax");
-			public static readonly int NumSteps = Shader.PropertyToID("_SRNumSteps");
-			public static readonly int MaxMipMap = Shader.PropertyToID("_SRMaxMipMap");
-			public static readonly int Normalization = Shader.PropertyToID("_SRNormalization");
-			public static readonly int SourceMip = Shader.PropertyToID("_SRSourceMip");
-			public static readonly int ColorSourceMip = Shader.PropertyToID("_SRColorSourceMip");
-			public static readonly int Intensity = Shader.PropertyToID("_SRIntensity");
-			public static readonly int DebugPass = Shader.PropertyToID("_SRDebugPass");
-			public static readonly int UseFresnel = Shader.PropertyToID("_SRUseFresnel");
-			public static readonly int SliceIndex = Shader.PropertyToID("_SRSliceIndex");
+			public static readonly int CDepth = Shader.PropertyToID("_SRC_Depth");
+			public static readonly int CNormals = Shader.PropertyToID("_SRC_Normals");
+			public static readonly int CSpec = Shader.PropertyToID("_SRC_Spec");
+			public static readonly int CColor = Shader.PropertyToID("_SRC_Color");
+			public static readonly int CResult = Shader.PropertyToID("_SRC_Result");
+			public static readonly int CScreenSize = Shader.PropertyToID("_SRC_ScreenSize");
+			public static readonly int CResultSize = Shader.PropertyToID("_SRC_ResultSize");
+			public static readonly int CZParams = Shader.PropertyToID("_SRC_ZParams");
+			public static readonly int CInvVP = Shader.PropertyToID("_SRC_InvVP");
+			public static readonly int CCamPos = Shader.PropertyToID("_SRC_CamPos");
+			public static readonly int CIntensity = Shader.PropertyToID("_SRC_Intensity");
+			public static readonly int CMaxRoughness = Shader.PropertyToID("_SRC_MaxRoughness");
+			public static readonly int CDebug = Shader.PropertyToID("_SRC_Debug");
 		}
 
-		ComputeShader m_RayTraceShader;
-		ComputeShader m_DepthPyramidShader;
-		ComputeShader m_ColorPyramidShader;
-		ComputeShader m_MedianBlurShader;
-		Material m_Material;
-		Texture2D m_Noise;
-
-		int m_RaycastKernel;
-		int m_ResolveKernel;
-		int m_TemporalKernel;
-		int m_DepthCopyKernel;
-		int m_DepthDownsampleKernel;
-
-		RTHandle m_SceneColor;
-		RTHandle m_DepthPyramid;
-		RTHandle m_DepthPing;
-		RTHandle m_ColorPing;
-		RTHandle m_RayCast;
-		RTHandle m_RayCastMask;
-		RTHandle m_Resolve;
-		RTHandle m_Temporal;
-		RTHandle m_Blur;
-		RTHandle m_History;
-
-		Camera m_HistoryCamera;
-		bool m_HistoryValid;
-		bool m_Initialized;
-
-		// From Unity TAA
-		int m_SampleIndex;
-		const int kSampleCount = 64;
-
-		static readonly ProfilingSampler s_ProfilingSampler = new ProfilingSampler("Stochastic Reflections");
+		// HDRP's opaque passes: GBuffer (deferred Lit), ForwardOnly (forward-only materials), unlit
+		static ShaderTagId[] s_Tags;
+		// HDRP's transparent passes: Forward (Lit), ForwardOnly (Unlit), unlit
+		static ShaderTagId[] s_TransparentTags;
 
 		public StochasticReflectionsPass()
 		{
@@ -127,431 +91,253 @@ namespace Trive.Rendering
 
 		bool Initialize()
 		{
-			if (m_Initialized)
-				return true;
-
-			m_RayTraceShader = Resources.Load<ComputeShader>("Shaders/HDRP/StochasticRayTrace");
-			m_DepthPyramidShader = Resources.Load<ComputeShader>("Shaders/HDRP/StochasticDepthPyramid");
-			m_ColorPyramidShader = Resources.Load<ComputeShader>("Shaders/HDRP/StochasticColorPyramid");
-			m_MedianBlurShader = Resources.Load<ComputeShader>("Shaders/HDRP/StochasticMedianBlur");
-			m_Noise = Resources.Load<Texture2D>("tex_BlueNoise_1024x1024_UNI");
-
-			Shader shader = Resources.Load<Shader>("Shaders/HDRP/StochasticSSR");
-			if (shader == null)
-				shader = Shader.Find("Hidden/Stochastic SSR (HDRP)");
-
-			if (shader != null)
-				m_Material = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
-
-			if (m_RayTraceShader == null || m_DepthPyramidShader == null || m_ColorPyramidShader == null ||
-			    m_MedianBlurShader == null || m_Noise == null || m_Material == null)
+			if (m_Initialized) return true;
+			m_Compute = Resources.Load<ComputeShader>(StochasticReflectionsCompute.ComputePath);
+			m_Decode = Resources.Load<ComputeShader>("Shaders/HDRP/StochasticReflectionsHDRP");
+			m_SpecShader = Resources.Load<Shader>("Shaders/HDRP/StochasticSpecHDRP");
+			m_MaskShader = Resources.Load<Shader>("Shaders/HDRP/StochasticTransparentMaskHDRP");
+			var composite = Resources.Load<Shader>("Shaders/HDRP/StochasticSSR");
+			if (m_Compute == null || m_Decode == null || m_SpecShader == null || m_MaskShader == null || composite == null)
 			{
 				Debug.LogError("Stochastic Reflections: missing resources. Make sure the package was imported completely.");
 				return false;
 			}
-
-			m_RaycastKernel = m_RayTraceShader.FindKernel("CSRaycast");
-			m_ResolveKernel = m_RayTraceShader.FindKernel("CSResolve");
-			m_TemporalKernel = m_RayTraceShader.FindKernel("CSTemporal");
-			m_DepthCopyKernel = m_DepthPyramidShader.FindKernel("CSCopyDepth");
-			m_DepthDownsampleKernel = m_DepthPyramidShader.FindKernel("CSDownsample");
-
+			m_Material = CoreUtils.CreateEngineMaterial(composite);
+			m_DecodeKernel = m_Decode.FindKernel("CSDecode");
+			m_CopyKernel = m_Decode.FindKernel("CSCopy");
+			m_ArrayKeyword = new LocalKeyword(m_Decode, "SR_INPUT_ARRAY");
+			s_Tags ??= new[] { new ShaderTagId("GBuffer"), new ShaderTagId("ForwardOnly"), new ShaderTagId("SRPDefaultUnlit") };
+			s_TransparentTags ??= new[] { new ShaderTagId("Forward"), new ShaderTagId("ForwardOnly"), new ShaderTagId("SRPDefaultUnlit") };
 			m_Initialized = true;
 			return true;
 		}
 
 		protected override void Execute(CustomPassContext ctx)
 		{
-			if (!Initialize())
-				return;
+			if (!Initialize()) return;
+			var hdCamera = ctx.hdCamera;
+			var settings = hdCamera.volumeStack?.GetComponent<StochasticReflectionsVolume>();
+			if (settings == null || !settings.IsActive()) return;
+			if (!SystemInfo.supportsComputeShaders) return;
+			// the deferred normal buffer and a single-sample colour buffer
+			if (ctx.cameraNormalBuffer == null || hdCamera.msaaEnabled) return;
 
-			HDCamera hdCamera = ctx.hdCamera;
-			VolumeStack stack = hdCamera.volumeStack;
-			if (stack == null)
-				return;
+			var camera = hdCamera.camera;
+			settings.CopyTo(m_Settings);
+			if (camera.cameraType == CameraType.Preview || camera.cameraType == CameraType.Reflection) return;
+			if (camera.cameraType == CameraType.SceneView && !m_Settings.sceneView) return;
+			int w = hdCamera.actualWidth, h = hdCamera.actualHeight;
+			if (w < 16 || h < 16) return;
 
-			StochasticReflectionsVolume settings = stack.GetComponent<StochasticReflectionsVolume>();
-			if (settings == null || !settings.IsActive())
-				return;
-
-			if (!SystemInfo.supportsComputeShaders || SystemInfo.copyTextureSupport == CopyTextureSupport.None)
-				return;
-
-			// The pass needs the deferred normal buffer, the motion vectors and an unmultisampled color buffer.
-			if (ctx.cameraNormalBuffer == null || ctx.cameraMotionVectorsBuffer == null || hdCamera.msaaEnabled)
-				return;
-
-			int width = hdCamera.actualWidth;
-			int height = hdCamera.actualHeight;
-			if (width <= 0 || height <= 0)
-				return;
-
-			Camera camera = hdCamera.camera;
-			bool isSceneView = camera.cameraType == CameraType.SceneView
-			                   || camera.cameraType == CameraType.Preview
-			                   || camera.cameraType == CameraType.Reflection;
-
-			Vector2Int raycastSize = new Vector2Int(width, height);
-			Vector2Int resolveSize = new Vector2Int(width, height);
-
-			if (settings.raycastDownsample.value)
+			var cmd = ctx.cmd;
+			using (new ProfilingScope(cmd, s_Sampler))
 			{
-				raycastSize.x = Mathf.Max(1, raycastSize.x / 2);
-				raycastSize.y = Mathf.Max(1, raycastSize.y / 2);
-			}
+				var hist = m_History.Get(camera);
+				var proj = hdCamera.mainViewConstants.projMatrix;   // GPU projection with the TAA jitter
+				var view = camera.worldToCameraMatrix;              // absolute world space (not HDRP's camera-relative)
+				var camPos = camera.transform.position;
+				var outputWidth = Mathf.Max(w, camera.pixelWidth);   // the output width dynamic resolution upscales to
+				var f = m_Frame;
+				StochasticReflectionsCompute.Setup(f, m_Settings, hist, camera, w, h, outputWidth, proj, view, camPos);
 
-			if (settings.resolveDownsample.value)
-			{
-				resolveSize.x = Mathf.Max(1, resolveSize.x / 2);
-				resolveSize.y = Mathf.Max(1, resolveSize.y / 2);
-			}
+				Allocate(f, ctx);
+				RenderInputs(ctx, w, h, settings.specularFromMaterials.value);
 
-			int lodCount = Mathf.FloorToInt(Mathf.Log(width, 2f) - 3f);
-			lodCount = Mathf.Clamp(lodCount, 1, kMaxLods);
-
-			AllocateTextures(width, height, raycastSize, resolveSize);
-
-			CommandBuffer cmd = ctx.cmd;
-			using (new ProfilingScope(cmd, s_ProfilingSampler))
-			{
-				HDCamera.ViewConstants viewConstants = hdCamera.mainViewConstants;
-				Matrix4x4 projMatrix = viewConstants.projMatrix;
-				Matrix4x4 invProjMatrix = projMatrix.inverse;
-				Matrix4x4 viewMatrix = viewConstants.viewMatrix;
-
-				Vector4 screenSize = new Vector4(width, height, 1f / width, 1f / height);
-				Vector4 rayCastSize = new Vector4(raycastSize.x, raycastSize.y, 1f / raycastSize.x, 1f / raycastSize.y);
-				Vector4 resolveSizeVec = new Vector4(resolveSize.x, resolveSize.y, 1f / resolveSize.x, 1f / resolveSize.y);
-				Vector4 noiseSize = new Vector4(m_Noise.width, m_Noise.height, 1f / m_Noise.width, 1f / m_Noise.height);
-				Vector4 zBufferParams = CalculateZBufferParams(camera);
-
-				Vector2 jitter = GenerateRandomOffset();
-				Vector4 jitterSizeAndOffset = new Vector4(
-					(float)width / m_Noise.width,
-					(float)height / m_Noise.height,
-					jitter.x,
-					jitter.y);
-
-				// Setup the compute shader constants.
-				cmd.SetComputeVectorParam(m_RayTraceShader, IDs.ScreenSize, screenSize);
-				cmd.SetComputeVectorParam(m_RayTraceShader, IDs.RayCastSize, rayCastSize);
-				cmd.SetComputeVectorParam(m_RayTraceShader, IDs.ResolveSize, resolveSizeVec);
-				cmd.SetComputeVectorParam(m_RayTraceShader, IDs.NoiseSize, noiseSize);
-				cmd.SetComputeVectorParam(m_RayTraceShader, IDs.JitterSizeAndOffset, jitterSizeAndOffset);
-				cmd.SetComputeVectorParam(m_RayTraceShader, IDs.ZBufferParams, zBufferParams);
-				cmd.SetComputeMatrixParam(m_RayTraceShader, IDs.ProjMatrix, projMatrix);
-				cmd.SetComputeMatrixParam(m_RayTraceShader, IDs.InvProjMatrix, invProjMatrix);
-				cmd.SetComputeMatrixParam(m_RayTraceShader, IDs.ViewMatrix, viewMatrix);
-				cmd.SetComputeFloatParam(m_RayTraceShader, IDs.BRDFBias, settings.brdfBias.value);
-				cmd.SetComputeFloatParam(m_RayTraceShader, IDs.Thickness, settings.thickness.value);
-				cmd.SetComputeFloatParam(m_RayTraceShader, IDs.EdgeFactor, settings.screenFadeSize.value);
-				cmd.SetComputeFloatParam(m_RayTraceShader, IDs.SmoothnessRange, settings.smoothnessRange.value);
-				cmd.SetComputeFloatParam(m_RayTraceShader, IDs.TResponseMin, settings.temporalResponseMin.value);
-				cmd.SetComputeFloatParam(m_RayTraceShader, IDs.TResponseMax, settings.temporalResponseMax.value);
-				cmd.SetComputeIntParam(m_RayTraceShader, IDs.NumSteps, settings.rayDistance.value);
-				cmd.SetComputeIntParam(m_RayTraceShader, IDs.MaxMipMap, settings.useMipMap.value ? lodCount : 1);
-				cmd.SetComputeIntParam(m_RayTraceShader, IDs.Normalization, settings.normalization.value ? 1 : 0);
-
-				// HDRP allocates the camera buffers as texture arrays even outside of XR, so the shaders
-				// have to select a slice explicitly. The pass does not support single pass instanced XR.
-				int sliceIndex = 0;
-				cmd.SetComputeIntParam(m_RayTraceShader, IDs.SliceIndex, sliceIndex);
-				cmd.SetComputeIntParam(m_DepthPyramidShader, IDs.SliceIndex, sliceIndex);
-
-				// Copy the scene color so it can be sampled while the reflections are composited back.
-				cmd.SetGlobalTexture(IDs.SceneColorSource, (RenderTargetIdentifier)ctx.cameraColorBuffer);
-				CoreUtils.DrawFullScreen(cmd, m_Material, (RenderTargetIdentifier)m_SceneColor, null, kCopyPass);
-
-				BuildDepthPyramid(cmd, ctx, width, height);
-
-				// Raycast
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_RaycastKernel, IDs.DepthPyramid, (RenderTargetIdentifier)m_DepthPyramid);
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_RaycastKernel, IDs.NormalBuffer, (RenderTargetIdentifier)ctx.cameraNormalBuffer);
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_RaycastKernel, IDs.DepthTexture, (RenderTargetIdentifier)ctx.cameraDepthBuffer);
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_RaycastKernel, IDs.Noise, m_Noise);
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_RaycastKernel, IDs.RayCast, (RenderTargetIdentifier)m_RayCast);
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_RaycastKernel, IDs.RayCastMask, (RenderTargetIdentifier)m_RayCastMask);
-				cmd.DispatchCompute(m_RayTraceShader, m_RaycastKernel, DivRoundUp(raycastSize.x, kKernelSize), DivRoundUp(raycastSize.y, kKernelSize), 1);
-
-				if (settings.useMipMap.value)
-					BuildColorPyramid(cmd, width, height, lodCount);
-
-				// Resolve
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_ResolveKernel, IDs.RayCastInput, (RenderTargetIdentifier)m_RayCast);
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_ResolveKernel, IDs.RayCastMaskInput, (RenderTargetIdentifier)m_RayCastMask);
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_ResolveKernel, IDs.SceneColor, (RenderTargetIdentifier)m_SceneColor);
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_ResolveKernel, IDs.NormalBuffer, (RenderTargetIdentifier)ctx.cameraNormalBuffer);
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_ResolveKernel, IDs.DepthTexture, (RenderTargetIdentifier)ctx.cameraDepthBuffer);
-				cmd.SetComputeTextureParam(m_RayTraceShader, m_ResolveKernel, IDs.ResolveResult, (RenderTargetIdentifier)m_Resolve);
-				cmd.DispatchCompute(m_RayTraceShader, m_ResolveKernel, DivRoundUp(resolveSize.x, kKernelSize), DivRoundUp(resolveSize.y, kKernelSize), 1);
-
-				RTHandle finalResult = m_Resolve;
-
-				bool useTemporal = settings.useTemporal.value && !isSceneView;
-				if (useTemporal)
+				f.Depth = m_Depth; f.Normals = m_Normals; f.Spec = m_Spec; f.Color = m_Color;
+				f.HiZ = m_HiZ; f.Pyramid = m_Pyramid; f.LightZ = m_LightZ; f.Rays = m_Rays; f.RaysExtra = m_RaysExtra;
+				f.Resolve = m_Resolve; f.ResolveDist = m_ResolveDist; f.Median = m_Median; f.Spatial = m_Spatial;
+				// Last frame's TAA image: only from a Game camera that rendered with TAA last frame (its history then holds that
+				// frame), at the same size, and with last frame's transparent mask (TAA's image has the transparents on top
+				// of the surfaces). Sampled through our own history depth for disocclusion, so the temporal pass must run.
+				var taa = m_Settings.previousFrameColor && camera.cameraType == CameraType.Game
+				          && camera.TryGetComponent<HDAdditionalCameraData>(out var camData)
+				          && camData.antialiasing == HDAdditionalCameraData.AntialiasingMode.TemporalAntialiasing;
+				var taaHistory = taa ? hdCamera.GetPreviousFrameRT((int)HDCameraFrameHistoryType.TemporalAntialiasing) : null;
+				var array = ctx.cameraDepthBuffer.rt.dimension == TextureDimension.Tex2DArray;
+				if (f.Temporal)
 				{
-					if (m_HistoryCamera != camera)
+					int prev = hist.Index, cur = hist.Index ^ 1;
+					f.HistPrev = hist.Color[prev]; f.HistDepthPrev = hist.Depth[prev]; f.HistDistPrev = hist.Dist[prev];
+					f.HistCur = hist.Color[cur]; f.HistDepthCur = hist.Depth[cur]; f.HistDistCur = hist.Dist[cur];
+					var frame = Time.frameCount;
+					f.UsePrevColor = hist.Valid && taaHistory != null && hist.TaaFrame == frame - 1
+					                 && (taaHistory.rt.dimension == TextureDimension.Tex2DArray) == array
+					                 && taaHistory.rt.width >= w && taaHistory.rt.height >= h
+					                 && hist.TransparentMask != null && hist.MaskFrame == frame - 1;
+					if (f.UsePrevColor)
 					{
-						m_HistoryCamera = camera;
-						m_HistoryValid = false;
-					}
-
-					if (m_HistoryValid)
-					{
-						cmd.SetComputeTextureParam(m_RayTraceShader, m_TemporalKernel, IDs.ResolveInput, (RenderTargetIdentifier)m_Resolve);
-						cmd.SetComputeTextureParam(m_RayTraceShader, m_TemporalKernel, IDs.PreviousTemporal, (RenderTargetIdentifier)m_History);
-						cmd.SetComputeTextureParam(m_RayTraceShader, m_TemporalKernel, IDs.RayCastInput, (RenderTargetIdentifier)m_RayCast);
-						cmd.SetComputeTextureParam(m_RayTraceShader, m_TemporalKernel, IDs.DepthTexture, (RenderTargetIdentifier)ctx.cameraDepthBuffer);
-						cmd.SetComputeTextureParam(m_RayTraceShader, m_TemporalKernel, IDs.MotionVectors, (RenderTargetIdentifier)ctx.cameraMotionVectorsBuffer);
-						cmd.SetComputeTextureParam(m_RayTraceShader, m_TemporalKernel, IDs.TemporalResult, (RenderTargetIdentifier)m_Temporal);
-						cmd.DispatchCompute(m_RayTraceShader, m_TemporalKernel, DivRoundUp(resolveSize.x, kKernelSize), DivRoundUp(resolveSize.y, kKernelSize), 1);
-
-						cmd.CopyTexture((RenderTargetIdentifier)m_Temporal, 0, 0, 0, 0, resolveSize.x, resolveSize.y,
-							(RenderTargetIdentifier)m_History, 0, 0, 0, 0);
-
-						finalResult = m_Temporal;
-					}
-					else
-					{
-						cmd.CopyTexture((RenderTargetIdentifier)m_Resolve, 0, 0, 0, 0, resolveSize.x, resolveSize.y,
-							(RenderTargetIdentifier)m_History, 0, 0, 0, 0);
-						m_HistoryValid = true;
+						Copy(cmd, taaHistory, m_PrevColor, w, h);
+						f.PrevColor = m_PrevColor;
+						f.PrevMask = hist.TransparentMask;
+						f.PrevColorVP = hist.PrevVPNoJitter;
 					}
 				}
-				else
+				if (camera.cameraType == CameraType.Game) UsedPreviousFrameColor = f.UsePrevColor;
+				StochasticReflectionsCompute.Dispatch(cmd, m_Compute, f);
+				var result = StochasticReflectionsCompute.Result(f);
+				if (f.Temporal)
 				{
-					m_HistoryValid = false;
+					var vpNoJitter = hdCamera.mainViewConstants.nonJitteredProjMatrix * view;
+					StochasticReflectionsCompute.AdvanceHistory(hist, f.VP, vpNoJitter, camPos, m_Settings.quality);
+					// this frame's transparent coverage, for next frame's TAA image (drawn after the dispatch read last frame's)
+					hist.TaaFrame = taa ? Time.frameCount : -1;
+					if (taa) DrawTransparentMask(ctx, hist, w, h);
 				}
 
-				// Median blur into a separate texture: writing in place races with the groups that still
-				// read their neighbourhood and produces block sized artifacts.
-				if (settings.blurring.value)
-				{
-					int blurKernel = settings.highQualityBlur.value ? 1 : 0;
-					cmd.SetComputeTextureParam(m_MedianBlurShader, blurKernel, IDs.BlurSource, (RenderTargetIdentifier)finalResult);
-					cmd.SetComputeTextureParam(m_MedianBlurShader, blurKernel, IDs.BlurDestination, (RenderTargetIdentifier)m_Blur);
-					cmd.DispatchCompute(m_MedianBlurShader, blurKernel, DivRoundUp(resolveSize.x, kKernelSize), DivRoundUp(resolveSize.y, kKernelSize), 1);
+				// composite parameters as globals, recorded in the command buffer (a material's own properties would be
+				// overwritten by the next camera before this one executes)
+				cmd.SetGlobalTexture(IDs.CDepth, m_Depth);
+				cmd.SetGlobalTexture(IDs.CNormals, m_Normals);
+				cmd.SetGlobalTexture(IDs.CSpec, m_Spec);
+				cmd.SetGlobalTexture(IDs.CColor, m_Color);
+				cmd.SetGlobalTexture(IDs.CResult, result);
+				cmd.SetGlobalVector(IDs.CScreenSize, new Vector4(w, h, 1f / w, 1f / h));
+				cmd.SetGlobalVector(IDs.CResultSize, new Vector4(f.Sw, f.Sh, 1f / f.Sw, 1f / f.Sh));
+				cmd.SetGlobalVector(IDs.CZParams, f.ZParams);
+				cmd.SetGlobalMatrix(IDs.CInvVP, f.InvVP);
+				cmd.SetGlobalVector(IDs.CCamPos, camPos);
+				cmd.SetGlobalFloat(IDs.CIntensity, m_Settings.intensity);
+				cmd.SetGlobalFloat(IDs.CMaxRoughness, m_Settings.maxRoughness);
+				cmd.SetGlobalFloat(IDs.CDebug, StochasticReflectionsDebug.Composite(m_Settings.debugView));
+				CoreUtils.DrawFullScreen(cmd, m_Material, ctx.cameraColorBuffer, null, 0);
+			}
+		}
 
-					finalResult = m_Blur;
+		/// <summary>Texel-for-texel copy of an HDRP buffer (texture array or 2D, at least w x h) into a plain 2D texture.</summary>
+		void Copy(CommandBuffer cmd, RTHandle src, RTHandle dst, int w, int h)
+		{
+			var k = m_CopyKernel;
+			cmd.SetKeyword(m_Decode, m_ArrayKeyword, src.rt.dimension == TextureDimension.Tex2DArray);
+			cmd.SetComputeTextureParam(m_Decode, k, IDs.CopyIn, src);
+			cmd.SetComputeTextureParam(m_Decode, k, IDs.CopyOut, dst);
+			cmd.SetComputeIntParams(m_Decode, IDs.DecodeSize, w, h);
+			cmd.DispatchCompute(m_Decode, k, (w + 7) / 8, (h + 7) / 8, 1);
+		}
+
+		/// <summary>
+		/// Every transparent's coverage in front of the opaque depth, into this camera's
+		/// <see cref="StochasticReflectionsHistory.TransparentMask"/>: next frame the colour pyramid uses that frame's own opaque
+		/// colour there instead of TAA's image, which has the transparents baked onto the surfaces behind them.
+		/// </summary>
+		void DrawTransparentMask(CustomPassContext ctx, StochasticReflectionsHistory hist, int w, int h)
+		{
+			var cmd = ctx.cmd;
+			var camera = ctx.hdCamera.camera;
+			CoreUtils.SetRenderTarget(cmd, m_MaskDraw, ctx.cameraDepthBuffer, ClearFlag.Color, Color.clear);
+			cmd.SetViewport(new Rect(0, 0, w, h));
+			var ds = new DrawingSettings(s_TransparentTags[0], new SortingSettings(camera) { criteria = SortingCriteria.CommonTransparent })
+			{
+				overrideShader = m_MaskShader,
+				overrideShaderPassIndex = 0,
+				perObjectData = PerObjectData.None,
+				enableInstancing = false,
+			};
+			for (var i = 1; i < s_TransparentTags.Length; i++) ds.SetShaderPassName(i, s_TransparentTags[i]);
+			var filter = new FilteringSettings(RenderQueueRange.transparent, camera.cullingMask) { batchLayerMask = ~BatchLayer.InstanceCullingMask };
+			var p = new RendererListParams(ctx.cullingResults, ds, filter);
+			cmd.DrawRendererList(ctx.renderContext.CreateRendererList(ref p));
+			hist.EnsureMask(w, h);
+			Copy(cmd, m_MaskDraw, hist.TransparentMask, w, h);
+			hist.MaskFrame = Time.frameCount;
+		}
+
+		/// <summary>Material F0 (override draw), then depth, normals, F0 + smoothness and colour as plain 2D textures.</summary>
+		void RenderInputs(CustomPassContext ctx, int w, int h, bool specFromMaterials)
+		{
+			var cmd = ctx.cmd;
+			using (new ProfilingScope(cmd, s_Inputs))
+			{
+				if (specFromMaterials)
+				{
+					CoreUtils.SetRenderTarget(cmd, m_SpecDraw, ctx.cameraDepthBuffer, ClearFlag.Color, Color.clear);
+					cmd.SetViewport(new Rect(0, 0, w, h));
+					var camera = ctx.hdCamera.camera;
+					var ds = new DrawingSettings(s_Tags[0], new SortingSettings(camera) { criteria = SortingCriteria.CommonOpaque })
+					{
+						overrideShader = m_SpecShader,
+						overrideShaderPassIndex = 0,
+						perObjectData = PerObjectData.None,
+						enableInstancing = false,
+					};
+					for (var i = 1; i < s_Tags.Length; i++) ds.SetShaderPassName(i, s_Tags[i]);
+					// Without the GPU Resident Drawer's batches: Unity ignores override shaders there and would draw them with their
+					// own shader into this target. They keep the dielectric F0 0.04 (alpha 0 = not drawn).
+					var filter = new FilteringSettings(RenderQueueRange.opaque, camera.cullingMask) { batchLayerMask = ~BatchLayer.InstanceCullingMask };
+					var p = new RendererListParams(ctx.cullingResults, ds, filter);
+					cmd.DrawRendererList(ctx.renderContext.CreateRendererList(ref p));
 				}
 
-				// Combine with the scene color.
-				cmd.SetGlobalTexture(IDs.SceneColor, (RenderTargetIdentifier)m_SceneColor);
-				cmd.SetGlobalTexture(IDs.ReflectionBuffer, (RenderTargetIdentifier)finalResult);
-				cmd.SetGlobalTexture(IDs.DepthTexture, (RenderTargetIdentifier)ctx.cameraDepthBuffer);
-				cmd.SetGlobalTexture(IDs.NormalBuffer, (RenderTargetIdentifier)ctx.cameraNormalBuffer);
-				cmd.SetGlobalTexture(IDs.DepthPyramid, (RenderTargetIdentifier)m_DepthPyramid);
-				cmd.SetGlobalTexture(IDs.RayCast, (RenderTargetIdentifier)m_RayCast);
-				cmd.SetGlobalMatrix(IDs.ProjMatrix, projMatrix);
-				cmd.SetGlobalMatrix(IDs.InvProjMatrix, invProjMatrix);
-				cmd.SetGlobalMatrix(IDs.ViewMatrix, viewMatrix);
-				cmd.SetGlobalVector(IDs.ZBufferParams, zBufferParams);
-				cmd.SetGlobalVector(IDs.ScreenSize, screenSize);
-				cmd.SetGlobalFloat(IDs.SmoothnessRange, settings.smoothnessRange.value);
-				cmd.SetGlobalFloat(IDs.Intensity, settings.intensity.value);
-				cmd.SetGlobalInt(IDs.DebugPass, (int)settings.debugPass.value);
-				cmd.SetGlobalInt(IDs.UseFresnel, settings.useFresnel.value ? 1 : 0);
-				cmd.SetGlobalInt(IDs.SliceIndex, sliceIndex);
-
-				CoreUtils.DrawFullScreen(cmd, m_Material, (RenderTargetIdentifier)ctx.cameraColorBuffer, null, kCombinePass);
+				var array = ctx.cameraDepthBuffer.rt.dimension == TextureDimension.Tex2DArray;
+				cmd.SetKeyword(m_Decode, m_ArrayKeyword, array);
+				var k = m_DecodeKernel;
+				cmd.SetComputeTextureParam(m_Decode, k, IDs.InDepth, ctx.cameraDepthBuffer);
+				cmd.SetComputeTextureParam(m_Decode, k, IDs.InNormal, ctx.cameraNormalBuffer);
+				cmd.SetComputeTextureParam(m_Decode, k, IDs.InColor, ctx.cameraColorBuffer);
+				cmd.SetComputeTextureParam(m_Decode, k, IDs.InSpec, specFromMaterials ? m_SpecDraw : ctx.cameraNormalBuffer);
+				cmd.SetComputeFloatParam(m_Decode, IDs.UseSpecDraw, specFromMaterials ? 1f : 0f);
+				cmd.SetComputeIntParams(m_Decode, IDs.DecodeSize, w, h);
+				cmd.SetComputeTextureParam(m_Decode, k, IDs.DepthOut, m_Depth);
+				cmd.SetComputeTextureParam(m_Decode, k, IDs.NormalsOut, m_Normals);
+				cmd.SetComputeTextureParam(m_Decode, k, IDs.SpecOut, m_Spec);
+				cmd.SetComputeTextureParam(m_Decode, k, IDs.ColorCopyOut, m_Color);
+				cmd.DispatchCompute(m_Decode, k, (w + 7) / 8, (h + 7) / 8, 1);
 			}
 		}
 
-		void BuildDepthPyramid(CommandBuffer cmd, CustomPassContext ctx, int width, int height)
+		void Allocate(StochasticReflectionsFrame f, CustomPassContext ctx)
 		{
-			// Mip 0 is a plain copy of the raw depth buffer.
-			cmd.SetComputeTextureParam(m_DepthPyramidShader, m_DepthCopyKernel, IDs.DepthTexture, (RenderTargetIdentifier)ctx.cameraDepthBuffer);
-			cmd.SetComputeTextureParam(m_DepthPyramidShader, m_DepthCopyKernel, IDs.DepthDestination, (RenderTargetIdentifier)m_DepthPyramid, 0);
-			cmd.SetComputeVectorParam(m_DepthPyramidShader, IDs.DepthSize, new Vector4(1f / width, 1f / height, 1f / width, 1f / height));
-			cmd.DispatchCompute(m_DepthPyramidShader, m_DepthCopyKernel, DivRoundUp(width, 8), DivRoundUp(height, 8), 1);
-
-			cmd.SetComputeTextureParam(m_DepthPyramidShader, m_DepthDownsampleKernel, IDs.DepthPyramid, (RenderTargetIdentifier)m_DepthPyramid);
-
-			for (int i = 1; i <= kMaxMinZLevels; i++)
+			int w = f.W, h = f.H;
+			Realloc(ref m_Depth, w, h, GraphicsFormat.R32_SFloat, "SSR_Depth");
+			Realloc(ref m_Normals, w, h, GraphicsFormat.R16G16B16A16_SFloat, "SSR_Normals");
+			Realloc(ref m_Spec, w, h, GraphicsFormat.R8G8B8A8_UNorm, "SSR_Spec");
+			Realloc(ref m_Color, w, h, GraphicsFormat.R16G16B16A16_SFloat, "SSR_Color");
+			// drawn with HDRP's depth buffer attached: its size and dimension
+			var depthRT = ctx.cameraDepthBuffer.rt;
+			Realloc(ref m_SpecDraw, depthRT.width, depthRT.height, GraphicsFormat.R8G8B8A8_UNorm, "SSR_SpecDraw",
+				randomWrite: false, dimension: depthRT.dimension, slices: depthRT.volumeDepth);
+			if (f.Temporal && m_Settings.previousFrameColor)
 			{
-				int sourceWidth = Mathf.Max(1, width >> (i - 1));
-				int sourceHeight = Mathf.Max(1, height >> (i - 1));
-				int destinationWidth = Mathf.Max(1, width >> i);
-				int destinationHeight = Mathf.Max(1, height >> i);
-
-				cmd.SetComputeVectorParam(m_DepthPyramidShader, IDs.DepthSize,
-					new Vector4(1f / destinationWidth, 1f / destinationHeight, 1f / sourceWidth, 1f / sourceHeight));
-				cmd.SetComputeIntParam(m_DepthPyramidShader, IDs.SourceMip, i - 1);
-				cmd.SetComputeTextureParam(m_DepthPyramidShader, m_DepthDownsampleKernel, IDs.DepthDestination, (RenderTargetIdentifier)m_DepthPing);
-				cmd.DispatchCompute(m_DepthPyramidShader, m_DepthDownsampleKernel, DivRoundUp(destinationWidth, 8), DivRoundUp(destinationHeight, 8), 1);
-
-				cmd.CopyTexture((RenderTargetIdentifier)m_DepthPing, 0, 0, 0, 0, destinationWidth, destinationHeight,
-					(RenderTargetIdentifier)m_DepthPyramid, 0, i, 0, 0);
+				Realloc(ref m_PrevColor, w, h, GraphicsFormat.R16G16B16A16_SFloat, "SSR_PrevColor");
+				Realloc(ref m_MaskDraw, depthRT.width, depthRT.height, GraphicsFormat.R8_UNorm, "SSR_TransparentMaskDraw",
+					randomWrite: false, dimension: depthRT.dimension, slices: depthRT.volumeDepth);
 			}
+			Realloc(ref m_HiZ, w, h, StochasticReflectionsCompute.HiZFormat, "SSR_HiZ", mips: true);
+			Realloc(ref m_Pyramid, w, h, StochasticReflectionsCompute.PyramidFormat, "SSR_ColorPyramid", mips: f.ColorMips > 1);
+			Realloc(ref m_LightZ, w, h, StochasticReflectionsCompute.LightZFormat, "SSR_LightZ", mips: f.ColorMips > 1);
+			Realloc(ref m_Rays, f.Rw, f.Rh, StochasticReflectionsCompute.RaysFormat, "SSR_Rays");
+			Realloc(ref m_RaysExtra, f.Rw, f.Rh, StochasticReflectionsCompute.RaysFormat, "SSR_RaysExtra",
+				dimension: TextureDimension.Tex2DArray, slices: Mathf.Max(1, f.ExtraRays));
+			Realloc(ref m_Resolve, f.Sw, f.Sh, StochasticReflectionsCompute.ResolveFormat, "SSR_Resolve", bilinear: true);
+			Realloc(ref m_ResolveDist, f.Sw, f.Sh, StochasticReflectionsCompute.DistFormat, "SSR_ResolveDist");
+			Realloc(ref m_Median, f.Sw, f.Sh, StochasticReflectionsCompute.ResolveFormat, "SSR_Median", bilinear: true);
+			Realloc(ref m_Spatial, f.Sw, f.Sh, StochasticReflectionsCompute.ResolveFormat, "SSR_Spatial", bilinear: true);
 		}
 
-		void BuildColorPyramid(CommandBuffer cmd, int width, int height, int lodCount)
+		static void Realloc(ref RTHandle handle, int width, int height, GraphicsFormat format, string name, bool mips = false,
+			bool randomWrite = true, bool bilinear = false, TextureDimension dimension = TextureDimension.Tex2D, int slices = 1)
 		{
-			cmd.SetComputeTextureParam(m_ColorPyramidShader, 0, IDs.ColorSource, (RenderTargetIdentifier)m_SceneColor);
-
-			for (int i = 0; i < lodCount; i++)
-			{
-				int sourceWidth = Mathf.Max(1, width >> i);
-				int sourceHeight = Mathf.Max(1, height >> i);
-				int destinationWidth = Mathf.Max(1, width >> (i + 1));
-				int destinationHeight = Mathf.Max(1, height >> (i + 1));
-
-				cmd.SetComputeVectorParam(m_ColorPyramidShader, IDs.ColorSize,
-					new Vector4(1f / destinationWidth, 1f / destinationHeight, 1f / sourceWidth, 1f / sourceHeight));
-				cmd.SetComputeIntParam(m_ColorPyramidShader, IDs.ColorSourceMip, i);
-				cmd.SetComputeTextureParam(m_ColorPyramidShader, 0, IDs.ColorDestination, (RenderTargetIdentifier)m_ColorPing);
-				cmd.DispatchCompute(m_ColorPyramidShader, 0, DivRoundUp(destinationWidth, 8), DivRoundUp(destinationHeight, 8), 1);
-
-				cmd.CopyTexture((RenderTargetIdentifier)m_ColorPing, 0, 0, 0, 0, destinationWidth, destinationHeight,
-					(RenderTargetIdentifier)m_SceneColor, 0, i + 1, 0, 0);
-			}
-		}
-
-		void AllocateTextures(int width, int height, Vector2Int raycastSize, Vector2Int resolveSize)
-		{
-			Realloc(ref m_SceneColor, width, height, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Bilinear, false, true,
-				"StochasticReflectionsSceneColor");
-			Realloc(ref m_DepthPyramid, width, height, GraphicsFormat.R32_SFloat, FilterMode.Point, true, true,
-				"StochasticReflectionsDepthPyramid");
-			Realloc(ref m_DepthPing, Mathf.Max(1, width / 2), Mathf.Max(1, height / 2), GraphicsFormat.R32_SFloat, FilterMode.Point, true, false,
-				"StochasticReflectionsDepthPing");
-			Realloc(ref m_ColorPing, Mathf.Max(1, width / 2), Mathf.Max(1, height / 2), GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Bilinear, true, false,
-				"StochasticReflectionsColorPing");
-			Realloc(ref m_RayCast, raycastSize.x, raycastSize.y, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Point, true, false,
-				"StochasticReflectionsRayCast");
-			Realloc(ref m_RayCastMask, raycastSize.x, raycastSize.y, GraphicsFormat.R16_SFloat, FilterMode.Point, true, false,
-				"StochasticReflectionsRayCastMask");
-			Realloc(ref m_Resolve, resolveSize.x, resolveSize.y, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Bilinear, true, false,
-				"StochasticReflectionsResolve");
-			Realloc(ref m_Temporal, resolveSize.x, resolveSize.y, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Bilinear, true, false,
-				"StochasticReflectionsTemporal");
-			Realloc(ref m_Blur, resolveSize.x, resolveSize.y, GraphicsFormat.R16G16B16A16_SFloat, FilterMode.Bilinear, true, false,
-				"StochasticReflectionsBlur");
-
-			if (m_History == null || m_History.rt == null || m_History.rt.width != resolveSize.x || m_History.rt.height != resolveSize.y)
-			{
-				if (m_History != null)
-					RTHandles.Release(m_History);
-
-				m_History = RTHandles.Alloc(
-					width: resolveSize.x,
-					height: resolveSize.y,
-					colorFormat: GraphicsFormat.R16G16B16A16_SFloat,
-					filterMode: FilterMode.Bilinear,
-					wrapMode: TextureWrapMode.Clamp,
-					dimension: TextureDimension.Tex2D,
-					enableRandomWrite: false,
-					useMipMap: false,
-					autoGenerateMips: false,
-					name: "StochasticReflectionsHistory");
-
-				m_HistoryValid = false;
-			}
-		}
-
-		static void Realloc(ref RTHandle handle, int width, int height, GraphicsFormat format, FilterMode filterMode,
-			bool enableRandomWrite, bool mipMapped, string name)
-		{
-			if (handle != null && handle.rt != null && handle.rt.width == width && handle.rt.height == height)
+			var rt = handle?.rt;
+			if (rt != null && rt.width == width && rt.height == height && rt.graphicsFormat == format && rt.useMipMap == mips
+			    && rt.dimension == dimension && rt.volumeDepth == slices)
 				return;
-
-			if (handle != null)
-				RTHandles.Release(handle);
-
-			handle = RTHandles.Alloc(
-				width: width,
-				height: height,
-				colorFormat: format,
-				filterMode: filterMode,
-				wrapMode: TextureWrapMode.Clamp,
-				dimension: TextureDimension.Tex2D,
-				enableRandomWrite: enableRandomWrite,
-				useMipMap: mipMapped,
-				autoGenerateMips: false,
-				name: name);
-		}
-
-		static int DivRoundUp(int value, int divisor)
-		{
-			return (value + divisor - 1) / divisor;
-		}
-
-		// From Unity TAA
-		static float GetHaltonValue(int index, int radix)
-		{
-			float result = 0f;
-			float fraction = 1f / radix;
-
-			while (index > 0)
-			{
-				result += (index % radix) * fraction;
-
-				index /= radix;
-				fraction /= radix;
-			}
-
-			return result;
-		}
-
-		Vector2 GenerateRandomOffset()
-		{
-			Vector2 offset = new Vector2(
-				GetHaltonValue(m_SampleIndex & 1023, 2),
-				GetHaltonValue(m_SampleIndex & 1023, 3));
-
-			if (++m_SampleIndex >= kSampleCount)
-				m_SampleIndex = 0;
-
-			return offset;
-		}
-
-		static Vector4 CalculateZBufferParams(Camera camera)
-		{
-			float farNearRatio = camera.farClipPlane / camera.nearClipPlane;
-
-			if (SystemInfo.usesReversedZBuffer)
-				return new Vector4(farNearRatio - 1f, 1f, (farNearRatio - 1f) / camera.farClipPlane, 1f / camera.farClipPlane);
-
-			return new Vector4(1f - farNearRatio, farNearRatio, (1f - farNearRatio) / camera.farClipPlane, 1f / camera.farClipPlane);
+			handle?.Release();
+			handle = RTHandles.Alloc(width, height, slices: slices, dimension: dimension, colorFormat: format,
+				filterMode: mips ? FilterMode.Trilinear : bilinear ? FilterMode.Bilinear : FilterMode.Point,
+				wrapMode: TextureWrapMode.Clamp, enableRandomWrite: randomWrite, useMipMap: mips, autoGenerateMips: false, name: name);
 		}
 
 		protected override void Cleanup()
 		{
-			ReleaseTextures();
-
-			if (m_Material != null)
-			{
-				CoreUtils.Destroy(m_Material);
-				m_Material = null;
-			}
-
+			foreach (var h in new[] { m_Depth, m_Normals, m_Spec, m_Color, m_SpecDraw, m_PrevColor, m_MaskDraw, m_HiZ, m_Pyramid, m_LightZ, m_Rays, m_RaysExtra,
+				         m_Resolve, m_ResolveDist, m_Median, m_Spatial })
+				h?.Release();
+			m_Depth = m_Normals = m_Spec = m_Color = m_SpecDraw = m_PrevColor = m_MaskDraw = m_HiZ = m_Pyramid = m_LightZ = m_Rays = m_RaysExtra = null;
+			m_Resolve = m_ResolveDist = m_Median = m_Spatial = null;
+			m_History.Release();
+			CoreUtils.Destroy(m_Material);
+			m_Material = null;
 			m_Initialized = false;
-		}
-
-		void ReleaseTextures()
-		{
-			ReleaseHandle(ref m_SceneColor);
-			ReleaseHandle(ref m_DepthPyramid);
-			ReleaseHandle(ref m_DepthPing);
-			ReleaseHandle(ref m_ColorPing);
-			ReleaseHandle(ref m_RayCast);
-			ReleaseHandle(ref m_RayCastMask);
-			ReleaseHandle(ref m_Resolve);
-			ReleaseHandle(ref m_Temporal);
-			ReleaseHandle(ref m_Blur);
-			ReleaseHandle(ref m_History);
-
-			m_HistoryCamera = null;
-			m_HistoryValid = false;
-		}
-
-		static void ReleaseHandle(ref RTHandle handle)
-		{
-			if (handle == null)
-				return;
-
-			RTHandles.Release(handle);
-			handle = null;
 		}
 	}
 }
+#endif

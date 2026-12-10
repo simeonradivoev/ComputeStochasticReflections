@@ -1,0 +1,929 @@
+// Stochastic screen-space reflections (MIT, Copyright (c) 2018 Simeon Radivoev), after Stachowiak's "Stochastic
+// Screen-Space Reflections" (SIGGRAPH 2015). Pipeline independent: StochasticReflectionsCompute.cs dispatches it for the
+// URP renderer feature and for the HDRP custom pass, which hand it plain 2D textures (depth, world normals, specular
+// F0 + smoothness, lit colour).
+//
+//   CSHiZCopy / CSHiZDown  Hi-Z: mip 0 = raw depth, each mip the nearest depth of the 2x2 (3x3 at odd edges) below it.
+//   CSPrepare   colour pyramid mip 0: last frame's TAA-resolved image reprojected to this frame (this frame's raw,
+//               jittered colour where that is off-screen, disoccluded or was under a transparent, or without TAA), premultiplied by coverage
+//               (a = 0 on sky, so rough reflections near the horizon don't blur the not-yet-drawn sky in). Beside it
+//               _SR_LightZ: (luma * view depth, luma), the depth the texel's light comes from once averaged into mips.
+//   CSDownsample  each mip (colour and light depth) from the one above with a 1-3-3-1 filter (4x4 texels) instead of a 2x2 box.
+//   CSRaycast   one ray per (ray-res) pixel, plus up to 3 extra rays (a texture array) where the temporal pass found
+//               the reflection flickering last frame: GGX-importance-sampled half vector (brdfBias pulls it toward the
+//               mirror direction), reflected view ray, Hi-Z march through DepthPyramid's nearest chain in
+//               screen space (pixel xy + device depth, both linear along a projected 3D line). Stores the hit
+//               (uv, raw depth, +pdf) or, on a miss, the ray direction and -pdf; 0 = not traced.
+//   CSResolve   per output pixel, 4 or 8 rays of neighbours (rotated per pixel), and their extra rays, are reused as if this pixel had shot
+//               them: weight = this pixel's BRDF * cos / that ray's pdf (ratio estimator). Hits read the colour
+//               pyramid at one fractional mip per pixel, sized by the hits' weighted cone footprint, each level with a
+//               cubic B-spline and the two nearest blended, each level's share kept only where its light sits at the
+//               hit's depth (the rest from the finer levels); misses count toward the weight only, so the output
+//               is premultiplied: rgb = hit radiance share, a = hit share. The composite fills (1 - a) with the
+//               fallback (URP: the reflection probes URP Lit already applied; HDRP: what HDRP already lit).
+//   CSTemporal  reprojects history at the reflection's virtual image point (surface + view ray * hit
+//               distance; surface itself when nothing was hit), validated by the stored surface depth,
+//               clipped to mean +- temporalClip (2) sigma of the 3x3 neighbourhood, history kept unless it was clipped far.
+//               Stores next to the depth each pixel's instability (|frame - history|, held with a decay) for the extra rays.
+//   CSMedian    3x3 median (McGuire's network), per channel (optional, fireflies).
+//   CSSpatial   edge-aware 5x5 blur, radius by roughness.
+
+#pragma kernel CSPrepare
+#pragma kernel CSRaycast
+#pragma kernel CSResolve
+#pragma kernel CSTemporal
+#pragma kernel CSMedian
+#pragma kernel CSSpatial
+#pragma kernel CSDownsample
+#pragma kernel CSHiZCopy
+#pragma kernel CSHiZDown
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+
+Texture2D<float>  _SR_Depth;          // camera depth (raw), full res
+Texture2D<float4> _SR_Normals;        // world normal xyz
+Texture2D<float4> _SR_Spec;           // specular F0 rgb, smoothness a
+Texture2D<float4> _SR_Color;          // lit opaque colour
+Texture2D<float>  _SR_HiZ;            // Hi-Z nearest chain (raw depth, mips; CSHiZCopy / CSHiZDown)
+Texture2D<float4> _SR_ColorPyramid;   // premultiplied colour + coverage, mips
+Texture2D<float2> _SR_LightZ;         // same size and mips: luma * view depth, luma (same filter)
+Texture2D<float4> _SR_Rays;
+Texture2D<float4> _SR_Resolve;
+Texture2D<float>  _SR_ResolveDist;
+Texture2D<float4> _SR_History;
+Texture2D<float2> _SR_HistoryDepth;   // x: surface view depth, y: instability (see CSTemporal)
+Texture2D<float4> _SR_BlurIn;
+Texture2D<float4> _SR_PrevColor;      // last frame's TAA-resolved colour (unjittered grid; URP only)
+Texture2D<float>  _SR_PrevTransparent; // last frame's transparent coverage (1 where one was drawn in front of the opaques)
+Texture2DArray<float4> _SR_RaysExtra; // extra rays where the reflection flickered, one per slice (w = 0: not traced)
+
+RWTexture2D<float4> _SR_ColorOut;
+RWTexture2D<float2> _SR_LightZOut;
+RWTexture2D<float4> _SR_RaysOut;
+RWTexture2DArray<float4> _SR_RaysExtraOut;
+RWTexture2D<float4> _SR_ResolveOut;
+RWTexture2D<float>  _SR_ResolveDistOut;
+RWTexture2D<float4> _SR_TemporalOut;
+RWTexture2D<float2> _SR_DepthOut;
+RWTexture2D<float4> _SR_BlurOut;
+RWTexture2D<float4> _SR_DownSrc;       // colour pyramid level L - 1 (CSDownsample)
+RWTexture2D<float4> _SR_DownDst;       // colour pyramid level L
+RWTexture2D<float2> _SR_DownSrcZ;      // light depth level L - 1
+RWTexture2D<float2> _SR_DownDstZ;      // light depth level L
+Texture2D<float>  _SR_HistDist;        // last frame's smoothed hit distance (m, 0 = none), history res
+RWTexture2D<float> _SR_HistDistOut;
+
+SamplerState sampler_PointClamp;
+SamplerState sampler_LinearClamp;
+
+float4 _SR_ScreenSize;     // full res w, h, 1/w, 1/h
+float4 _SR_RaySize;        // ray res
+float4 _SR_ResolveSize;    // resolve res
+float4 _SR_ZParams;        // eye depth = 1 / (z * raw + w)
+float4x4 _SR_VP;           // GPU view-projection the depth was rendered with
+float4x4 _SR_InvVP;
+float4x4 _SR_PrevVP;
+float3 _SR_CamPos;
+float  _SR_Near;
+float  _SR_MaxSteps;
+float  _SR_MaxLevel;       // highest Hi-Z mip used
+float  _SR_MaxDistance;    // ray length (m)
+float  _SR_Thickness;      // m, grows 2 % with distance
+float  _SR_BrdfBias;       // 0 = full GGX lobe, 1 = mirror
+float  _SR_MaxRoughness;   // perceptual roughness above which nothing is traced
+float  _SR_EdgeFade;       // screen-edge fade width (uv)
+float  _SR_ColorMips;      // levels in the colour pyramid (1: colorMips off)
+float  _SR_MipDepth;       // a mip's light counts at a hit within this fraction of the hit's view depth
+float  _SR_PixelsPerMeter; // pixels covered by 1 m at 1 m depth (vertical)
+float  _SR_Frame;
+float2 _SR_RayJitter;      // full-res pixel of each 2x2 block a half-res ray starts from
+float  _SR_HistValid;
+float  _SR_ResponseMin;
+float  _SR_ResponseMax;
+float  _SR_ClipSigma;      // history clip box half-width in neighbourhood sigmas
+float  _SR_UsePrevColor;   // 1: build the pyramid from _SR_PrevColor
+float4x4 _SR_PrevColorVP;  // last frame's unjittered view-projection
+float  _SR_ReuseRays;      // neighbours' rays the resolve reuses per pixel (4 or 8)
+float  _SR_ExtraRays;      // most extra rays per pixel where the reflection flickered (0 = off)
+float  _SR_ExtraThreshold; // instability per extra ray
+float4 _SR_DownSize;       // CSDownsample: destination w, h, source w, h
+float  _SR_DebugExtra;     // 1: the spatial pass outputs the reflection in grey, red where extra rays were traced
+
+#if UNITY_REVERSED_Z
+#define ZS (-1.0)          // raw * ZS grows with distance on every platform
+#else
+#define ZS (1.0)
+#endif
+
+// ------------------------------------------------------------------------------------------- helpers
+float Lin(float raw) { return 1.0 / (_SR_ZParams.z * raw + _SR_ZParams.w); }
+
+bool IsSky(float raw)
+{
+#if UNITY_REVERSED_Z
+    return raw <= 1e-7;
+#else
+    return raw >= 1.0 - 1e-7;
+#endif
+}
+
+float3 WorldPos(float2 uv, float raw)
+{
+#if !UNITY_REVERSED_Z
+    raw = raw * 2.0 - 1.0;
+#endif
+    float4 cs = float4(uv * 2.0 - 1.0, raw, 1.0);
+#if UNITY_UV_STARTS_AT_TOP
+    cs.y = -cs.y;
+#endif
+    float4 ws = mul(_SR_InvVP, cs);
+    return ws.xyz / ws.w;
+}
+
+// clip -> (uv, raw depth)
+float3 ClipToScreen(float4 cs)
+{
+    float3 ndc = cs.xyz / cs.w;
+#if UNITY_UV_STARTS_AT_TOP
+    ndc.y = -ndc.y;
+#endif
+    float raw = ndc.z;
+#if !UNITY_REVERSED_Z
+    raw = raw * 0.5 + 0.5;
+#endif
+    return float3(ndc.xy * 0.5 + 0.5, raw);
+}
+
+float2 ProjectUV(float4x4 vp, float3 p, out float w)
+{
+    float4 cs = mul(vp, float4(p, 1.0));
+    w = cs.w;
+    float2 ndc = cs.xy / max(cs.w, 1e-5);
+#if UNITY_UV_STARTS_AT_TOP
+    ndc.y = -ndc.y;
+#endif
+    return ndc * 0.5 + 0.5;
+}
+
+float3 LoadNormal(int2 px)
+{
+    float3 n = _SR_Normals[px].xyz;
+    return dot(n, n) > 1e-4 ? normalize(n) : float3(0, 1, 0);
+}
+
+float IGN(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
+
+float _SR_NoiseType;            // StochasticReflectionsNoise: 0 filter-adapted, 1 blue noise, 2 interleaved gradient, 3 white
+Texture2D<float4> _SR_BlueNoise; // 64x64, two independent void-and-cluster masks in r and g
+Texture2D<float4> _SR_FastNoise; // 64 x (64 * 32) flipbook, one slice per frame: rg a unit-disk point (b, a unused here)
+
+uint HashU(uint x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
+
+// Two decorrelated values in 0..1 for this pixel and frame (_SR_Frame stands still while the temporal pass is off).
+float2 Noise2(uint2 px)
+{
+    float2 xi;
+    [branch] if (_SR_NoiseType < 0.5)
+    {
+        // Filter-adapted (FAST): a pixel's 32 disk points are a Fibonacci spiral (radius^2 stratified, angle by the golden angle),
+        // ordered over the 32 slices so the reuse and the temporal blend cancel them. Angle / 2 pi and radius^2 are two uniform
+        // numbers stratified together. The slices loop as they are (shifting them per cycle would undo the optimisation).
+        uint2 p = px & 63u;
+        float2 d = _SR_FastNoise[uint2(p.x, p.y + ((uint)_SR_Frame & 31u) * 64u)].rg * 2.0 - 1.0;
+        xi = float2(frac(atan2(d.y, d.x) * 0.1591549431 + 1.0), saturate(dot(d, d)));
+    }
+    else if (_SR_NoiseType < 1.5)
+    {
+        // blue in space; over frames each pixel walks the R2 sequence, which covers 0..1 x 0..1 evenly in few frames
+        xi = frac(_SR_BlueNoise[px & 63].rg + _SR_Frame * float2(0.7548776662, 0.5698402910));
+    }
+    else if (_SR_NoiseType < 2.5)
+    {
+        // The pattern stays where it is and each pixel's values turn per frame (golden ratio and R2 steps, both cover 0..1
+        // evenly over frames). Shifting the pattern itself per frame (Jimenez's 5.588 px) slid its diagonal bands across
+        // the reflections. The second value reads the pattern transposed, so its bands run the other way.
+        float a = IGN((float2)px);
+        float b = IGN((float2)px.yx + float2(47.0, 17.0));
+        xi = frac(float2(a, b) + _SR_Frame * float2(0.6180339887, 0.7548776662));
+    }
+    else
+    {
+        uint h = HashU(px.x + HashU(px.y + HashU((uint)_SR_Frame)));
+        xi = float2(h & 0xffffu, h >> 16) / 65536.0;
+    }
+    return xi;
+}
+
+float3x3 Basis(float3 n)
+{
+    float3 up = abs(n.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
+    float3 t = normalize(cross(up, n));
+    float3 b = cross(n, t);
+    return float3x3(t, b, n);
+}
+
+// GGX: alpha = perceptual roughness^2
+float3 SampleGGX(float2 xi, float alpha)
+{
+    float a2 = alpha * alpha;
+    float phi = TWO_PI * xi.x;
+    float cosT = sqrt((1.0 - xi.y) / (1.0 + (a2 - 1.0) * xi.y));
+    float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+    return float3(sinT * cos(phi), sinT * sin(phi), cosT);
+}
+
+float D_GGX(float nh, float a2) { float d = (nh * a2 - nh) * nh + 1.0; return a2 / (PI * d * d + 1e-7); }
+
+float Vis_SmithJoint(float nl, float nv, float a)
+{
+    float lv = nl * (nv * (1.0 - a) + a);
+    float ll = nv * (nl * (1.0 - a) + a);
+    return 0.5 / (lv + ll + 1e-5);
+}
+
+float Alpha(float perceptualRough) { float a = perceptualRough * perceptualRough; return max(a, 0.01); }
+
+float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+// Last frame showed this point at puv (view depth pw) if the history depth there matches. Disoccluded otherwise when the
+// difference is more than the surface's own depth step to a neighbouring pixel allows: on a far floor seen at a grazing
+// angle one pixel spans up to a metre of depth, so a fixed 3 % test failed under sub-pixel turns.
+bool HistoryDepthMatches(int2 px, float lin, float2 puv, float pw)
+{
+    float hz = _SR_HistoryDepth.SampleLevel(sampler_PointClamp, puv, 0).x;
+    int2 sz = (int2)_SR_ScreenSize.xy - 1;
+    float slope = max(abs(Lin(_SR_Depth[min(px + int2(1, 0), sz)]) - lin), abs(Lin(_SR_Depth[max(px - int2(1, 0), 0)]) - lin));
+    slope = max(slope, max(abs(Lin(_SR_Depth[min(px + int2(0, 1), sz)]) - lin), abs(Lin(_SR_Depth[max(px - int2(0, 1), 0)]) - lin)));
+    float pxScale = _SR_ScreenSize.x * _SR_ResolveSize.z;                    // full-res pixels per history texel
+    return abs(hz - pw) <= pw * 0.03 + 0.05 + 1.5 * pxScale * min(slope, pw * 0.25);
+}
+
+// Extra rays this surface point gets: by how much the reflection there flickered recently (the temporal pass's instability,
+// read where the point was last frame). The most over a small footprint (+-2 history texels), because the resolve reuses
+// the rays of neighbours up to 3 ray texels away: a thin line's flickering reflection needs them traced around it too.
+int ExtraRaysAt(float3 pos)
+{
+    if (_SR_HistValid < 0.5 || _SR_ExtraRays < 0.5) return 0;
+    float pw;
+    float2 puv = ProjectUV(_SR_PrevVP, pos, pw);
+    if (pw <= 1e-4 || any(puv < 0.0) || any(puv > 1.0)) return 0;
+    float2 t = 2.0 * _SR_ResolveSize.zw;
+    float inst = _SR_HistoryDepth.SampleLevel(sampler_PointClamp, puv, 0).y;
+    inst = max(inst, _SR_HistoryDepth.SampleLevel(sampler_PointClamp, puv + float2(t.x, t.y), 0).y);
+    inst = max(inst, _SR_HistoryDepth.SampleLevel(sampler_PointClamp, puv + float2(-t.x, t.y), 0).y);
+    inst = max(inst, _SR_HistoryDepth.SampleLevel(sampler_PointClamp, puv + float2(t.x, -t.y), 0).y);
+    inst = max(inst, _SR_HistoryDepth.SampleLevel(sampler_PointClamp, puv - t, 0).y);
+    return (int)min(_SR_ExtraRays, floor(inst / max(_SR_ExtraThreshold, 1e-3)));
+}
+
+// --------------------------------------------------------------------------------------- CSPrepare
+// Last frame's image has a transparent (a trail, smoke, a projectile) drawn over this point. The depth buffer only has the
+// surface behind it, so TAA's colour there is not that surface's: reflected, it put the trail on far walls. Read with a
+// small footprint, as TAA spreads an edge over about a pixel.
+bool TransparentInHistory(float2 puv)
+{
+    float2 o = 0.75 * _SR_ScreenSize.zw;
+    float m = _SR_PrevTransparent.SampleLevel(sampler_LinearClamp, puv + float2(o.x, o.y), 0);
+    m = max(m, _SR_PrevTransparent.SampleLevel(sampler_LinearClamp, puv + float2(-o.x, o.y), 0));
+    m = max(m, _SR_PrevTransparent.SampleLevel(sampler_LinearClamp, puv + float2(o.x, -o.y), 0));
+    m = max(m, _SR_PrevTransparent.SampleLevel(sampler_LinearClamp, puv + float2(-o.x, -o.y), 0));
+    return m > 0.0;
+}
+
+[numthreads(8, 8, 1)]
+void CSPrepare(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_SR_ScreenSize.xy)) return;
+    float raw = _SR_Depth[id.xy];
+    float cover = IsSky(raw) ? 0.0 : 1.0;
+    float3 c = _SR_Color[id.xy].rgb;
+    // This frame's colour is jittered and not anti-aliased: a bright line thinner than a pixel is drawn on some frames
+    // and missed on others. Last frame's TAA output holds it steadily (spread over the pixels it touches). Static scenery
+    // reprojects by camera motion; a moving object's pixel fails the depth test there and keeps this frame's colour.
+    if (_SR_UsePrevColor > 0.5 && cover > 0.0)
+    {
+        float2 uv = (id.xy + 0.5) * _SR_ScreenSize.zw;
+        float pw;
+        float2 puv = ProjectUV(_SR_PrevColorVP, WorldPos(uv, raw), pw);
+        if (pw > 1e-4 && all(puv >= 0.0) && all(puv <= 1.0) && HistoryDepthMatches((int2)id.xy, Lin(raw), puv, pw)
+            && !TransparentInHistory(puv))
+            c = _SR_PrevColor.SampleLevel(sampler_LinearClamp, puv, 0).rgb;
+    }
+    c = clamp(c, 0.0, 6e4);       // keep inf (and negatives) from spreading through every mip
+    _SR_ColorOut[id.xy] = float4(c * cover, cover);
+    float l = Luma(c) * cover;
+    _SR_LightZOut[id.xy] = float2(l * (cover > 0.0 ? Lin(raw) : 0.0), l);
+}
+
+// --------------------------------------------------------------------------------------- Hi-Z march
+// Ray in screen space P(t) = P0 + t * D, P = (pixel x, pixel y, raw * ZS), t in [0, 1]. A cell of mip L that
+// the whole segment inside it stays in front of (its nearest depth) is skipped and the march climbs a level;
+// otherwise it descends (moving up to where the ray crosses that depth when it goes away from the camera).
+// At mip 0 the ray is behind the pixel's surface: a hit when it is no further behind than the thickness,
+// else it passed behind something and keeps going.
+bool HiZTrace(float3 origin, float3 dir, out float2 hitUV, out float hitRaw)
+{
+    hitUV = 0; hitRaw = 0;
+    float4 c0 = mul(_SR_VP, float4(origin, 1.0));
+    float4 c1 = mul(_SR_VP, float4(origin + dir * _SR_MaxDistance, 1.0));
+    float nearW = _SR_Near * 1.01;
+    if (c1.w < nearW) c1 = lerp(c0, c1, (c0.w - nearW) / max(c0.w - c1.w, 1e-6));   // stop at the near plane
+    float3 s0 = ClipToScreen(c0), s1 = ClipToScreen(c1);
+    float3 P0 = float3(s0.xy * _SR_ScreenSize.xy, s0.z * ZS);
+    float3 P1 = float3(s1.xy * _SR_ScreenSize.xy, s1.z * ZS);
+    float3 D = P1 - P0;
+    float lenPix = length(D.xy);
+
+    // where the segment leaves the screen
+    float tMax = 1.0;
+    if (D.x > 1e-6) tMax = min(tMax, (_SR_ScreenSize.x - P0.x) / D.x);
+    else if (D.x < -1e-6) tMax = min(tMax, -P0.x / D.x);
+    if (D.y > 1e-6) tMax = min(tMax, (_SR_ScreenSize.y - P0.y) / D.y);
+    else if (D.y < -1e-6) tMax = min(tMax, -P0.y / D.y);
+
+    float invLen = 1.0 / max(lenPix, 1e-4);
+    float tEps = 0.02 * invLen;
+    float2 invD = float2(abs(D.x) > 1e-6 ? 1.0 / D.x : 1e10, abs(D.y) > 1e-6 ? 1.0 / D.y : 1e10);
+    float2 stepDir = float2(D.x > 0.0 ? 1.0 : 0.0, D.y > 0.0 ? 1.0 : 0.0);
+    int2 fullSize = (int2)_SR_ScreenSize.xy;
+    int maxLevel = (int)_SR_MaxLevel;
+
+    float t = 1.0 * invLen;          // one pixel out (the origin is already lifted off the surface)
+    int level = 0;
+    int steps = (int)_SR_MaxSteps;
+    [loop] for (int i = 0; i < steps; i++)
+    {
+        if (t >= tMax) return false;
+        float3 P = P0 + D * t;
+        float cellSize = exp2((float)level);
+        float2 cell = floor(P.xy / cellSize);
+        float2 bound = (cell + stepDir) * cellSize;
+        // an axis the ray doesn't move along never limits the cell exit
+        float2 tb = float2(abs(D.x) > 1e-6 ? (bound.x - P0.x) * invD.x : 1e10, abs(D.y) > 1e-6 ? (bound.y - P0.y) * invD.y : 1e10);
+        float tExit = min(min(tb.x, tb.y) + tEps, tMax);
+        int2 mipSize = max(1, fullSize >> level);
+        float zCell = _SR_HiZ.Load(int3(clamp((int2)cell, 0, mipSize - 1), level)) * ZS;
+        float zEnter = P.z, zExit = P0.z + D.z * tExit;
+        if (max(zEnter, zExit) < zCell)
+        {
+            t = tExit;
+            level = min(level + 1, maxLevel);
+            continue;
+        }
+        float tCross = D.z > 1e-9 ? max(t, (zCell - P0.z) / D.z) : t;
+        if (level > 0)
+        {
+            t = tCross;
+            level--;
+            continue;
+        }
+        float3 H = P0 + D * tCross;
+        float sceneLin = Lin(zCell * ZS);
+        float rayLin = Lin(H.z * ZS);
+        // Further behind the surface than the thickness: the ray went into or behind an object the screen
+        // only shows the front of. Whatever it met past there was drawn as if seen through it (a crate's
+        // back in a mirror showed the wall behind the crate): it is a miss, for the fallback to fill.
+        if (rayLin - sceneLin >= _SR_Thickness + sceneLin * 0.02 && !IsSky(zCell * ZS)) return false;
+        if (rayLin - sceneLin < _SR_Thickness + sceneLin * 0.02)
+        {
+            // A surface facing away from the ray is no hit: the ray's own start surface (on a slanted surface
+            // the first pixels' depth samples sit up to half a pixel's depth step in front of the ray) or a
+            // surface seen from behind. Keep marching past it.
+            int2 hp = clamp((int2)H.xy, 0, fullSize - 1);
+            if (!IsSky(zCell * ZS) && dot(LoadNormal(hp), dir) < 0.0)
+            {
+                hitUV = H.xy * _SR_ScreenSize.zw;
+                hitRaw = zCell * ZS;
+                return true;
+            }
+        }
+        t = tExit;                    // its own surface (facing away), within the thickness
+    }
+    return false;
+}
+
+// Last frame's hit distance at this point (averaged over 3x3 and frames by the temporal pass); 0 when there is none.
+float SmoothedHitDistance(float3 pos)
+{
+    if (_SR_HistValid < 0.5) return 0.0;
+    float pw;
+    float2 puv = ProjectUV(_SR_PrevVP, pos, pw);
+    if (pw <= 1e-4 || any(puv < 0.0) || any(puv > 1.0)) return 0.0;
+    return _SR_HistDist.SampleLevel(sampler_PointClamp, puv, 0);
+}
+
+// --------------------------------------------------------------------------------------- CSRaycast
+// One GGX-sampled ray from pos: the hit (uv, raw depth, +pdf), or on a miss (direction, -pdf), or 0 below the horizon.
+float4 TraceRay(float3 pos, float3 n, float3 v, float alpha, float lin, float2 xi)
+{
+    xi.y = lerp(xi.y, 0.0, _SR_BrdfBias);
+    float3 h = mul(SampleGGX(xi, alpha), Basis(n));
+    float3 l = reflect(-v, h);
+    float nl = dot(n, l);
+    if (nl <= 1e-3) return 0;                                 // below the horizon: contributes nothing
+
+    float nh = saturate(dot(n, h)), vh = saturate(dot(v, h));
+    float pdf = max(D_GGX(nh, alpha * alpha) * nh / (4.0 * max(vh, 1e-4)), 1e-5);
+
+    float3 origin = pos + n * (0.01 + lin * 0.002);
+    float2 hitUV; float hitRaw;
+    if (HiZTrace(origin, l, hitUV, hitRaw)) return float4(hitUV, hitRaw, pdf);
+    return float4(l, -pdf);
+}
+
+[numthreads(8, 8, 1)]
+void CSRaycast(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_SR_RaySize.xy)) return;
+    float scale = _SR_ScreenSize.x * _SR_RaySize.z;      // 1 or 2
+    int2 px = min((int2)(id.xy * scale + (scale > 1.5 ? _SR_RayJitter : 0.0)), (int2)_SR_ScreenSize.xy - 1);
+    float raw = _SR_Depth[px];
+    float4 spec = _SR_Spec[px];
+    float pr = 1.0 - spec.a;
+    int extraLayers = (int)_SR_ExtraRays;
+    if (IsSky(raw) || pr > _SR_MaxRoughness)
+    {
+        _SR_RaysOut[id.xy] = 0;
+        for (int e = 0; e < extraLayers; e++) _SR_RaysExtraOut[uint3(id.xy, e)] = 0;
+        return;
+    }
+
+    float2 uv = (px + 0.5) * _SR_ScreenSize.zw;
+    float3 pos = WorldPos(uv, raw);
+    float3 n = LoadNormal(px);
+    float3 v = normalize(_SR_CamPos - pos);
+    float alpha = Alpha(pr);
+    float lin = Lin(raw);
+    // Indexed by the ray grid, not the screen pixel: with half-res rays the screen pixel steps by 2, and every second texel
+    // of a blue (or filter-adapted) noise is no longer blue. The resolve reuses neighbours in this grid, which is where the
+    // noise must be spread.
+    float2 xi = Noise2(id.xy);
+    _SR_RaysOut[id.xy] = TraceRay(pos, n, v, alpha, lin, xi);
+
+    // Where the reflection flickered, more rays: the first one's noise shifted along the R2 sequence, so they spread over
+    // the lobe instead of clumping.
+    int extra = ExtraRaysAt(pos);
+    [loop] for (int L = 0; L < extraLayers; L++)
+    {
+        float4 r = 0;
+        if (L < extra) r = TraceRay(pos, n, v, alpha, lin, frac(xi + (L + 1) * float2(0.7548776662, 0.5698402910)));
+        _SR_RaysExtraOut[uint3(id.xy, L)] = r;
+    }
+}
+
+// --------------------------------------------------------------------------------------- CSResolve
+// Reused neighbours' rays (ray texels), the first _SR_ReuseRays of them, turned by 0/90/180/270 degrees per pixel.
+static const int2 kOffsets[8] = { int2(0, 0), int2(0, 2), int2(2, -2), int2(-2, -2), int2(2, 1), int2(-2, 1), int2(1, -1), int2(-1, 3) };
+
+// Cubic B-spline read of one pyramid level as 4 bilinear taps. Bilinear magnification of a coarse level shows its texel
+// grid: a thin line's blur slid across it as the camera moved and pulsed in shape and brightness. The B-spline is smooth
+// across texel edges. The colour and its light depth are read with the same taps.
+struct BSplineTaps { float2 p0, p1, g0, g1; };
+
+BSplineTaps BSplineAt(float2 uv, int level)
+{
+    float w, h, levels;
+    _SR_ColorPyramid.GetDimensions((uint)level, w, h, levels);
+    float2 size = float2(w, h);
+    float2 st = uv * size - 0.5;
+    float2 i = floor(st);
+    float2 f = st - i;
+    float2 f2 = f * f, f3 = f2 * f;
+    float2 w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    float2 w1 = (3.0 * f3 - 6.0 * f2 + 4.0) / 6.0;
+    float2 w2 = (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) / 6.0;
+    float2 w3 = f3 / 6.0;
+    BSplineTaps t;
+    t.g0 = w0 + w1; t.g1 = w2 + w3;
+    // one bilinear tap between texels -1 and 0, one between +1 and +2 (relative to texel i)
+    t.p0 = (i + 0.5 - 1.0 + w1 / t.g0) / size;
+    t.p1 = (i + 0.5 + 1.0 + w3 / t.g1) / size;
+    return t;
+}
+
+#define BSPLINE_READ(tex, t, level) \
+    ((t).g0.y * ((t).g0.x * tex.SampleLevel(sampler_LinearClamp, float2((t).p0.x, (t).p0.y), level)  \
+               + (t).g1.x * tex.SampleLevel(sampler_LinearClamp, float2((t).p1.x, (t).p0.y), level)) \
+   + (t).g1.y * ((t).g0.x * tex.SampleLevel(sampler_LinearClamp, float2((t).p0.x, (t).p1.y), level)  \
+               + (t).g1.x * tex.SampleLevel(sampler_LinearClamp, float2((t).p1.x, (t).p1.y), level)))
+
+// One level, with the share of it whose light sits at the hit's depth (1 at level 0: that is the hit pixel itself).
+// Screen-space mips average across depth edges: a texel beside a near, bright object (a glowing blade) holds its glow too,
+// so a hit on a far wall next to it on screen read the blade, and far walls reflected a blade that was nowhere near them.
+float4 PyramidLevel(float2 uv, int level, float hitLin, out float keep)
+{
+    BSplineTaps t = BSplineAt(uv, level);
+    keep = 1.0;
+    if (level > 0)
+    {
+        float2 lz = BSPLINE_READ(_SR_LightZ, t, level);
+        float zl = lz.y > 1e-6 ? lz.x / lz.y : hitLin;
+        keep = saturate(2.0 - 2.0 * abs(zl - hitLin) / max(_SR_MipDepth * hitLin, 1e-4));   // full within half the tolerance
+    }
+    return BSPLINE_READ(_SR_ColorPyramid, t, level);
+}
+
+// A fractional level for a hit at view depth hitLin: the two nearest levels blended, each level's colour kept by its share at
+// the hit's depth and the rest taken from the next finer level (down to the hit pixel).
+float4 SamplePyramid(float2 uv, float mip, float hitLin)
+{
+    if (_SR_ColorMips < 1.5) return _SR_ColorPyramid.SampleLevel(sampler_LinearClamp, uv, 0);   // colorMips off: full res, bilinear
+    int lo = (int)floor(mip);
+    float t = mip - lo;
+    // level lo, filled in from below where its light is at another depth
+    float4 c = 0;
+    float rest = 1.0;
+    [loop] for (int L = lo; L >= 0 && rest > 0.01; L--)
+    {
+        float keep;
+        float4 s = PyramidLevel(uv, L, hitLin, keep);
+        c += rest * keep * s;
+        rest *= 1.0 - keep;
+    }
+    if (t > 1e-3 && lo + 1 < (int)_SR_ColorMips)
+    {
+        float keep;
+        float4 s = PyramidLevel(uv, lo + 1, hitLin, keep);
+        c = lerp(c, keep * s + (1.0 - keep) * c, t);
+    }
+    return c;
+}
+
+// One reused ray as seen from this pixel: weight = this pixel's BRDF * cos / that ray's pdf (0 when not traced or below
+// this pixel's horizon); for a hit, also its screen-edge / distance fade, distance, uv and blur footprint (pixels).
+struct ReusedRay { float w; float fade; float dist; float2 uv; float footprint; float lin; };
+
+ReusedRay Reuse(float4 r, float3 pos, float3 n, float3 v, float nv, float alpha, float a2, float coneTan)
+{
+    ReusedRay o = (ReusedRay)0;
+    if (r.w == 0.0) return o;                    // not traced
+    bool hit = r.w > 0.0;
+    float3 hitPos = 0;
+    float3 l;
+    if (hit) { hitPos = WorldPos(r.xy, r.z); l = normalize(hitPos - pos); }
+    else l = r.xyz;
+    float nl = dot(n, l);
+    if (nl <= 0.0) return o;
+    float3 h = normalize(l + v);
+    o.w = clamp(D_GGX(saturate(dot(n, h)), a2) * Vis_SmithJoint(nl, nv, alpha) * nl / abs(r.w), 1e-3, 64.0);
+    if (!hit) return o;
+
+    o.dist = length(hitPos - pos);
+    float2 e = min(r.xy, 1.0 - r.xy);
+    o.fade = smoothstep(0.0, 1.0, saturate(min(e.x, e.y) / max(_SR_EdgeFade, 1e-4)));
+    o.fade *= saturate((1.0 - o.dist / _SR_MaxDistance) * 5.0);
+    o.lin = Lin(r.z);
+    o.footprint = 2.0 * coneTan * o.dist * _SR_PixelsPerMeter / max(o.lin, 1e-3);
+    o.uv = r.xy;
+    return o;
+}
+
+// Ray of layer L (0: every pixel's own ray, 1..: the extra rays) of the neighbour at kOffsets[k], turned by rot.
+float4 LoadReused(int2 rc, uint rot, int k, int L)
+{
+    int2 o = kOffsets[k];
+    o = rot == 1 ? int2(-o.y, o.x) : rot == 2 ? -o : rot == 3 ? int2(o.y, -o.x) : o;
+    int2 q = clamp(rc + o, 0, (int2)_SR_RaySize.xy - 1);
+    return L == 0 ? _SR_Rays[q] : _SR_RaysExtra[int3(q, L - 1)];
+}
+
+[numthreads(8, 8, 1)]
+void CSResolve(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_SR_ResolveSize.xy)) return;
+    float2 uv = (id.xy + 0.5) * _SR_ResolveSize.zw;
+    int2 px = min((int2)(uv * _SR_ScreenSize.xy), (int2)_SR_ScreenSize.xy - 1);
+    float raw = _SR_Depth[px];
+    float pr = 1.0 - _SR_Spec[px].a;
+    if (IsSky(raw) || pr > _SR_MaxRoughness) { _SR_ResolveOut[id.xy] = 0; _SR_ResolveDistOut[id.xy] = 0; return; }
+
+    float3 pos = WorldPos(uv, raw);
+    float3 n = LoadNormal(px);
+    float3 v = normalize(_SR_CamPos - pos);
+    float nv = saturate(dot(n, v));
+    float alpha = Alpha(pr);
+    float a2 = alpha * alpha;
+    // reflection cone (half-angle tangent) for the colour mip; the stochastic rays already spread
+    // the lobe, so only what brdfBias took out of it is put back as blur
+    float coneTan = alpha * (1.0 - _SR_BrdfBias) * 0.5;
+
+    int2 rc = min((int2)(uv * _SR_RaySize.xy), (int2)_SR_RaySize.xy - 1);
+    // The turn is per pixel and the same every frame: the rays already change per frame through the noise, whose order over
+    // frames is chosen (filter-adapted) for a fixed reuse pattern; a turn that changed too broke that order.
+    uint rot = (uint)(IGN((float2)id.xy) * 4.0) & 3;
+    int count = (int)_SR_ReuseRays;
+    // the neighbours' extra rays too where this pixel flickered (the ray pass traced them on the same test)
+    int layers = 1 + ExtraRaysAt(pos);
+
+    // Pass 1: weights and blur footprints of the reused rays. The colour mip is chosen once per pixel from their weighted
+    // footprint (pass 2), not per ray: the reused rays change every frame, and a level per ray made each pixel jump
+    // between mips from frame to frame.
+    float wsum = 0; float fpSum = 0; float fpW = 0;
+    [loop] for (int L = 0; L < layers; L++)
+        [loop] for (int k = 0; k < count; k++)
+        {
+            ReusedRay o = Reuse(LoadReused(rc, rot, k, L), pos, n, v, nv, alpha, a2, coneTan);
+            wsum += o.w;
+            fpSum += o.w * o.fade * o.footprint; fpW += o.w * o.fade;
+        }
+
+    // Pass 2: every hit read at the pixel's one level (B-spline, blended between the two nearest levels). The level comes
+    // from the reflection cone's footprint at the hit distance the temporal pass smoothed over frames, where there is one:
+    // from this frame's few random rays it drifted from frame to frame, and a thin line's brightness drifted with it.
+    float footprint = fpW > 0.0 ? fpSum / fpW : 1.0;
+    float dist = SmoothedHitDistance(pos);
+    if (dist > 0.0)
+    {
+        float camDist = max(length(pos - _SR_CamPos), 1e-3);
+        float imageLin = Lin(raw) * (camDist + dist) / camDist;     // view depth of the reflection's virtual image
+        footprint = 2.0 * coneTan * dist * _SR_PixelsPerMeter / max(imageLin, 1e-3);
+    }
+    float mip = clamp(log2(max(footprint, 1.0)), 0.0, _SR_ColorMips - 1.0);
+    float3 rgb = 0; float cover = 0; float dsum = 0;
+    [loop] for (int L2 = 0; L2 < layers; L2++)
+        [loop] for (int j = 0; j < count; j++)
+        {
+            ReusedRay o = Reuse(LoadReused(rc, rot, j, L2), pos, n, v, nv, alpha, a2, coneTan);
+            if (o.fade <= 0.0) continue;
+            float4 c = SamplePyramid(o.uv, mip, o.lin);
+            float wf = o.w * o.fade * saturate(c.a * 2.0);   // blurred into the sky: fall back
+            float3 col = c.rgb / max(c.a, 1e-4);
+            // Averaged tonemapped (Karis): small glowing lights are a few very bright pixels, so whichever reused ray
+            // happened to land on one made the pixel flash. c / (1 + luma) bounds each sample; undone below.
+            rgb += wf * col / (1.0 + Luma(col));
+            cover += wf;
+            dsum += wf * o.dist;
+        }
+    if (cover > 1e-5)
+    {
+        float3 mean = rgb / cover;
+        rgb = cover * mean / max(1.0 - Luma(mean), 1e-3);
+    }
+    float4 res = wsum > 0.0 ? float4(rgb, cover) / wsum : 0.0;
+    // NaN / infinity -> 0: one bad value would live on in the history (and the upscaler's, downstream)
+    _SR_ResolveOut[id.xy] = all(res >= 0.0) && all(res < 6e4) ? res : float4(0, 0, 0, 0);
+    _SR_ResolveDistOut[id.xy] = cover > 1e-5 ? dsum / cover : 0.0;
+}
+
+// --------------------------------------------------------------------------------------- CSTemporal
+// Reversible tonemap of the premultiplied resolve (rgb only; a = hit share stays linear).
+float4 ToneMap(float4 c) { return float4(c.rgb / (1.0 + Luma(c.rgb)), c.a); }
+float4 UnToneMap(float4 c) { return float4(c.rgb / max(1.0 - Luma(c.rgb), 1e-3), c.a); }
+
+float4 ClipAABB(float4 mn, float4 mx, float4 p)
+{
+    float4 c = 0.5 * (mx + mn);
+    float4 e = 0.5 * (mx - mn) + 1e-5;
+    float4 d = p - c;
+    float4 u = abs(d / e);
+    float m = max(max(u.x, u.y), max(u.z, u.w));
+    return m > 1.0 ? c + d / m : p;
+}
+
+[numthreads(8, 8, 1)]
+void CSTemporal(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_SR_ResolveSize.xy)) return;
+    float2 uv = (id.xy + 0.5) * _SR_ResolveSize.zw;
+    int2 px = min((int2)(uv * _SR_ScreenSize.xy), (int2)_SR_ScreenSize.xy - 1);
+    float4 cur = _SR_Resolve[id.xy];
+    float raw = _SR_Depth[px];
+    _SR_HistDistOut[id.xy] = _SR_ResolveDist[id.xy];   // this frame's own where the history doesn't hold (below)
+    if (IsSky(raw)) { _SR_TemporalOut[id.xy] = cur; _SR_DepthOut[id.xy] = 0; return; }
+    float lin = Lin(raw);
+    _SR_DepthOut[id.xy] = float2(lin, 0);
+    if (_SR_HistValid < 0.5) { _SR_TemporalOut[id.xy] = cur; return; }
+
+    float3 pos = WorldPos(uv, raw);
+    float pw;
+    float2 puv = ProjectUV(_SR_PrevVP, pos, pw);
+    if (pw <= 1e-4 || any(puv < 0.0) || any(puv > 1.0)) { _SR_TemporalOut[id.xy] = cur; return; }
+    if (!HistoryDepthMatches(px, lin, puv, pw)) { _SR_TemporalOut[id.xy] = cur; return; }
+
+    // Everything below in tonemapped space (rgb / (1 + luma), undone at the end): in HDR a small bright emitter
+    // widened the clip box and its frame-to-frame flashes went straight through to the screen.
+    float4 curT = ToneMap(cur);
+
+    // variance clipping: the stochastic input is noisy, so its min / max box is wide on one frame and narrow
+    // on the next; mean +- _SR_ClipSigma sigma keeps the history stable and still rejects stale reflections.
+    // The same 3x3 also averages the hit distance (below).
+    float4 m1 = 0, m2 = 0;
+    float dSum = 0, dN = 0;
+    int2 size = (int2)_SR_ResolveSize.xy;
+    [unroll] for (int y = -1; y <= 1; y++)
+        [unroll] for (int x = -1; x <= 1; x++)
+        {
+            int2 q = clamp((int2)id.xy + int2(x, y), 0, size - 1);
+            float4 s = ToneMap(_SR_Resolve[q]);
+            m1 += s; m2 += s * s;
+            float dq = _SR_ResolveDist[q];
+            if (dq > 0.0) { dSum += dq; dN += 1.0; }
+        }
+    float4 mu = m1 / 9.0;
+    float4 sigma = sqrt(max(m2 / 9.0 - mu * mu, 0.0));
+
+    // The reflection moves with its virtual image (behind the mirror), not with the surface. Its distance is the
+    // mean of only 4-8 random rays per pixel: used as is, neighbouring pixels fetched history from scattered places and
+    // the reflection wobbled while the camera moved (the camera orbits, so the distance matters). Averaged over the 3x3,
+    // and the surface's own reprojection is kept as the other candidate, the two weighted by how near each is to the
+    // current neighbourhood mean (mixed pixels, e.g. a near strip's reflection over a far wall's).
+    // Hit distance for the next frame's blur level: the 3x3 mean, averaged over frames.
+    float dCur = dN > 0.0 ? dSum / dN : 0.0;
+    float dPrev = _SR_HistDist.SampleLevel(sampler_PointClamp, puv, 0);
+    _SR_HistDistOut[id.xy] = dCur > 0.0 && dPrev > 0.0 ? lerp(dCur, dPrev, 0.9) : dCur;
+
+    float4 prevS = ToneMap(_SR_History.SampleLevel(sampler_LinearClamp, puv, 0));
+    float4 prev = prevS;
+    if (dN > 0.0)
+    {
+        float vw;
+        float2 vuv = ProjectUV(_SR_PrevVP, pos + normalize(pos - _SR_CamPos) * (dSum / dN), vw);
+        if (vw > 1e-4 && all(vuv >= 0.0) && all(vuv <= 1.0))
+        {
+            float4 prevV = ToneMap(_SR_History.SampleLevel(sampler_LinearClamp, vuv, 0));
+            // Weighted by closeness, not picked: a per-pixel pick flipped between the two from frame to frame on a thin
+            // line's reflection while the camera moved.
+            float dV = length(prevV - mu), dS = length(prevS - mu);
+            float wV = 1.0 / (dV * dV + 1e-4), wS = 1.0 / (dS * dS + 1e-4);
+            prev = (prevV * wV + prevS * wS) / (wV + wS);
+        }
+    }
+    float4 clipped = ClipAABB(mu - _SR_ClipSigma * sigma, mu + _SR_ClipSigma * sigma, prev);
+    // keep most of the history unless it had to move a long way (a stale reflection)
+    float moved = length(clipped - prev) / (length(sigma) + 0.02);
+    float k = lerp(_SR_ResponseMax, _SR_ResponseMin, saturate(moved));
+    float4 outc = UnToneMap(lerp(curT, clipped, k));
+    _SR_TemporalOut[id.xy] = all(outc >= 0.0) && all(outc < 6e4) ? outc : cur;
+    // Instability: how far this frame's reflection is from the history (tonemapped luma), held with a slow decay so a
+    // pixel that flickered keeps its extra rays for a few frames instead of toggling them every other frame.
+    float prevInst = _SR_HistoryDepth.SampleLevel(sampler_PointClamp, puv, 0).y;
+    float inst = max(abs(Luma(curT.rgb) - Luma(prev.rgb)), prevInst * 0.85);
+    _SR_DepthOut[id.xy] = float2(lin, isfinite(inst) ? saturate(inst) : 0.0);
+}
+
+// --------------------------------------------------------------------------------------- CSMedian
+#define s2(a, b)               t = a; a = min(a, b); b = max(t, b);
+#define mn3(a, b, c)           s2(a, b); s2(a, c);
+#define mx3(a, b, c)           s2(b, c); s2(a, c);
+#define mnmx3(a, b, c)         mx3(a, b, c); s2(a, b);
+#define mnmx4(a, b, c, d)      s2(a, b); s2(c, d); s2(a, c); s2(b, d);
+#define mnmx5(a, b, c, d, e)   s2(a, b); s2(c, d); mn3(a, c, e); mx3(b, d, e);
+#define mnmx6(a, b, c, d, e, f) s2(a, d); s2(b, e); s2(c, f); mn3(a, b, c); mx3(d, e, f);
+
+[numthreads(8, 8, 1)]
+void CSMedian(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_SR_ResolveSize.xy)) return;
+    int2 size = (int2)_SR_ResolveSize.xy;
+    float4 v[9];
+    [unroll] for (int y = -1; y <= 1; y++)
+        [unroll] for (int x = -1; x <= 1; x++)
+            v[(y + 1) * 3 + (x + 1)] = _SR_BlurIn[clamp((int2)id.xy + int2(x, y), 0, size - 1)];
+    float4 t;
+    mnmx6(v[0], v[1], v[2], v[3], v[4], v[5]);
+    mnmx5(v[1], v[2], v[3], v[4], v[6]);
+    mnmx4(v[2], v[3], v[4], v[7]);
+    mnmx3(v[3], v[4], v[8]);
+    _SR_BlurOut[id.xy] = v[4];
+}
+
+// --------------------------------------------------------------------------------------- CSSpatial
+// Edge-aware 5x5 blur, radius growing with roughness (mirrors keep their detail, glossy surfaces lose the
+// stochastic grain and meet the soft fallback without a hard step). Weights: Gaussian x depth x normal.
+// Feathering: where screen-space hits and misses meet (the hit share a varies across the feather width) the
+// radius grows to the feather width, so the hits ramp into the soft fallback instead of switching per pixel
+// (premultiplied: blurring rgb and a together blends hit colour and fallback weight alike). The feather width scales
+// with roughness like the radius, up to _SR_SoftEdge at the cut-off: on a mirror every reflected object's outline is a
+// hit / miss boundary, and a sharp reflection must keep it sharp; only glossy reflections are soft enough to hide a seam.
+float _SR_BlurRadius;      // pixels at the roughness cut-off
+float _SR_SoftEdge;        // pixels: blur radius at a hit / miss boundary at the roughness cut-off (0 = off)
+
+[numthreads(8, 8, 1)]
+void CSSpatial(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_SR_ResolveSize.xy)) return;
+    float2 uv = (id.xy + 0.5) * _SR_ResolveSize.zw;
+    int2 px = min((int2)(uv * _SR_ScreenSize.xy), (int2)_SR_ScreenSize.xy - 1);
+    float4 c0 = _SR_BlurIn[id.xy];
+    float raw = _SR_Depth[px];
+    float pr = 1.0 - _SR_Spec[px].a;
+    if (IsSky(raw) || pr > _SR_MaxRoughness) { _SR_BlurOut[id.xy] = c0; return; }
+    if (_SR_DebugExtra > 0.5)
+    {
+        float e = ExtraRaysAt(WorldPos(uv, raw)) / max(_SR_ExtraRays, 1.0);
+        float g = 0.5 * Luma(c0.rgb) / (1.0 + Luma(c0.rgb));
+        _SR_BlurOut[id.xy] = float4(g + e, g, g, 1);
+        return;
+    }
+    float z = Lin(raw);
+    float3 n = LoadNormal(px);
+    int2 size = (int2)_SR_ResolveSize.xy;
+    float toResolve = _SR_ResolveSize.x * _SR_ScreenSize.z;                   // full-res pixels -> resolve pixels
+    float rough01 = saturate(pr / max(_SR_MaxRoughness, 1e-3));
+    float radius = lerp(0.5, _SR_BlurRadius, rough01);
+    float soft = _SR_SoftEdge * rough01;
+    if (soft > 0.5)
+    {
+        // hit-share range over a ring half the feather radius out
+        float ring = max(1.0, 0.5 * soft * toResolve);
+        float aMin = c0.a, aMax = c0.a;
+        [unroll] for (int j = 0; j < 8; j++)
+        {
+            float ang = j * 0.7853982;
+            int2 q = clamp((int2)id.xy + (int2)round(float2(cos(ang), sin(ang)) * ring), 0, size - 1);
+            float a = _SR_BlurIn[q].a;
+            aMin = min(aMin, a); aMax = max(aMax, a);
+        }
+        radius = max(radius, soft * smoothstep(0.05, 0.5, aMax - aMin));
+    }
+    float stepPx = radius * 0.5 * toResolve;
+    if (stepPx < 0.3) { _SR_BlurOut[id.xy] = c0; return; }
+    // Per-pixel rotation of the tap grid (a wide sparse grid would otherwise print copies), the same every frame: this
+    // runs after the temporal pass, so a rotation that changed per frame was new noise nothing averaged (only TAA, which
+    // can't follow a reflection in motion): thin bright lines blinked as taps landed on them or not.
+    float rot = IGN((float2)id.xy) * 6.2831853;
+    float2x2 R = float2x2(cos(rot), -sin(rot), sin(rot), cos(rot));
+    float4 acc = 0; float wsum = 0;
+    float2 scale = _SR_ScreenSize.xy * _SR_ResolveSize.zw;
+    [unroll] for (int y = -2; y <= 2; y++)
+        [unroll] for (int x = -2; x <= 2; x++)
+        {
+            int2 q = clamp((int2)id.xy + (int2)round(mul(R, float2(x, y)) * stepPx), 0, size - 1);
+            int2 qp = min((int2)((q + 0.5) * scale), (int2)_SR_ScreenSize.xy - 1);
+            float qz = Lin(_SR_Depth[qp]);
+            float w = exp(-0.5 * (x * x + y * y) / 2.0);
+            w *= exp(-abs(qz - z) / (z * 0.02 + 0.02));
+            w *= pow(saturate(dot(LoadNormal(qp), n)), 8.0);
+            acc += _SR_BlurIn[q] * w;
+            wsum += w;
+        }
+    _SR_BlurOut[id.xy] = wsum > 1e-4 ? acc / wsum : c0;
+}
+
+// --------------------------------------------------------------------------------------- CSDownsample
+// One colour-pyramid level (and its light depth) from the one above: each texel weighs the 4x4 source texels around it 1-3-3-1 per axis (/8).
+// A 2x2 box put a thin line's whole brightness in one texel when the line fell inside a 2x2 block and half in each of two
+// when it fell on a block edge, so the line pulsed in the mips as the camera moved. With 1-3-3-1 the shifted kernels sum
+// to a constant, and the line's peak is the same at every position.
+[numthreads(8, 8, 1)]
+void CSDownsample(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_SR_DownSize.xy)) return;
+    int2 srcMax = (int2)_SR_DownSize.zw - 1;
+    int2 base = (int2)id.xy * 2 - 1;
+    static const float kW[4] = { 1.0, 3.0, 3.0, 1.0 };
+    float4 sum = 0;
+    float2 sumZ = 0;
+    [unroll] for (int y = 0; y < 4; y++)
+        [unroll] for (int x = 0; x < 4; x++)
+        {
+            int2 q = clamp(base + int2(x, y), 0, srcMax);
+            float w = kW[x] * kW[y];
+            sum += w * _SR_DownSrc[q];
+            sumZ += w * _SR_DownSrcZ[q];
+        }
+    _SR_DownDst[id.xy] = sum / 64.0;
+    _SR_DownDstZ[id.xy] = sumZ / 64.0;
+}
+
+// --------------------------------------------------------------------------------------- Hi-Z
+// Nearest (closest to the camera) raw depth per footprint: a ray in front of a cell's nearest depth misses everything
+// in it. Mip L texel (x, y) covers full-res pixels [x, x+1) * 2^L; when the source size is odd the last column / row
+// also takes the extra texel, so every texel covers its whole footprint. Read and written through R32 UAVs.
+Texture2D<float>   _SR_HiZDepth;
+RWTexture2D<float> _SR_HiZSrc;
+RWTexture2D<float> _SR_HiZDst;
+uint4 _SR_HiZSize;          // source w, h; destination w, h
+
+#if UNITY_REVERSED_Z
+#define HIZ_NEARER(a, b) max(a, b)
+#else
+#define HIZ_NEARER(a, b) min(a, b)
+#endif
+
+[numthreads(8, 8, 1)]
+void CSHiZCopy(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= _SR_HiZSize.zw)) return;
+    _SR_HiZDst[id.xy] = _SR_HiZDepth[id.xy];
+}
+
+[numthreads(8, 8, 1)]
+void CSHiZDown(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= _SR_HiZSize.zw)) return;
+    uint2 s = id.xy * 2;
+    uint2 smax = _SR_HiZSize.xy - 1;
+    uint nx = ((_SR_HiZSize.x & 1) != 0 && id.x == _SR_HiZSize.z - 1) ? 3 : 2;
+    uint ny = ((_SR_HiZSize.y & 1) != 0 && id.y == _SR_HiZSize.w - 1) ? 3 : 2;
+    float n = _SR_HiZSrc[min(s, smax)];
+    [unroll] for (uint j = 0; j < 3; j++)
+    {
+        [unroll] for (uint i = 0; i < 3; i++)
+        {
+            if (i >= nx || j >= ny) continue;
+            n = HIZ_NEARER(n, _SR_HiZSrc[min(s + uint2(i, j), smax)]);
+        }
+    }
+    _SR_HiZDst[id.xy] = n;
+}

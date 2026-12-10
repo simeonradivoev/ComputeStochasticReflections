@@ -1,46 +1,74 @@
 # Compute Stochastic Screen Space Reflections
-Compute Stochastic Screen Space Reflections for Unity post processing. Utilizing shared memory for performance.
-Should be mostly production ready, except for a few Hierarchical Z-depth casting artifacts.
+Compute Stochastic Screen Space Reflections for Unity: URP (Render Graph), HDRP and the built-in pipeline with Post Processing v2.
 
-> **Unity 6 / HDRP 17.5 port**
-> The package has been updated to Unity 6 and HDRP 17.5 with a new `CustomPass` + `VolumeComponent`
-> implementation next to the original Post Processing v2 one. This port was carried out with the help of
-> an AI coding agent. The PPv2 / built-in pipeline path is unchanged.
+> **3.0: URP and a rewritten HDRP path.** URP and HDRP run the same compute shader
+> (`Resources/Shaders/Common/StochasticReflections.compute`, dispatched by `StochasticReflectionsCompute`); each pipeline
+> only prepares its inputs and composites the result. The PPv2 / built-in path is unchanged. The URP and HDRP work was
+> carried out with the help of an AI coding agent.
 
 # Contents
 * [Features](#Features)
 * [Requirements](#Requirements)
 * [Installation](#Installation)
-* [Usage](#Usage)
+* [Usage (URP)](#usage-urp-render-graph--unity-6)
+* [Usage (HDRP)](#usage-hdrp-17--unity-6)
+* [Usage (Post Processing v2)](#usage-post-processing-v2)
 * [References](#References)
 * [Showcase](#Showcase)
-* [Real life usage](#Real-life-usage)
-* [Screenshots](#Screenshots)
-* [Before and After](#Before-and-After)
 * [Performance](#Performance)
 
 # Features
-* Hierarchical Z-depth casting
-* Temporal reflection depth reprojection
-* Median Filtering for extra denoising
-* Reflection Color Mipmap Pyramid
-* Raycast and resolve pass downsampling
-* Frame reprojection for faking multiple bounces
-* Specular elongation
-* Contact hardening
+URP and HDRP:
+* Hi-Z ray march through a nearest-depth pyramid, GGX importance sampling with a mirror bias
+* Ray noise (`noise`), read per ray texel so half-res rays keep its spectrum:
+  * **Blue noise** (default): void-and-cluster, each pixel stepped along the R2 sequence per frame. Even grain and the
+    least flicker
+  * **Filter adapted**: spatiotemporal noise after Donnelly et al. 2024 ("FAST"), 32 frames whose order is optimised
+    for this effect's ray reuse and temporal blend
+  * **Interleaved gradient**: held still, values turned per frame. Least noise, but its diagonal lattice shows
+  * **White**: per pixel and frame hash, for comparison
+
+  The noise stands still while the temporal pass is off. The textures' generators are in `Tools~` (Python with numpy
+  and Pillow; the filter-adapted one also needs numba)
+* Ratio-estimator resolve that reuses 4 or 8 neighbours' rays per pixel, the pattern turned per pixel (fixed over frames)
+* Colour pyramid built with a 1-3-3-1 filter (each level read as a UAV of the one above), read with a cubic B-spline
+  at one fractional mip per pixel, sized by the reflection cone at the hit distance the temporal pass averaged.
+  A blurred level only counts the light that sits at the hit's depth (`mipDepthTolerance`), so a far wall beside a
+  bright, near object on screen does not reflect its glow
+* Temporal accumulation at the reflection's virtual image (and the surface, weighted by closeness), variance clipping
+  in tonemapped space (`temporalClip`, 2 sigma by default), a disocclusion test that allows the surface's own depth slope
+* Extra rays (up to 3) only where the reflection flickered in the last frames
+* Optional 3x3 median and an edge-aware spatial filter that widens where hits and misses meet
+* Half-res rays (start pixel rotating per frame) and/or half-res resolve with a depth-aware upsample
+* Reflects last frame's TAA image (reprojected) instead of the jittered raw frame, so thin bright lines don't blink in
+  reflections; a transparent-coverage mask keeps TAA's transparents off the surfaces behind them (`previousFrameColor`,
+  needs TAA on the camera)
+* Quality presets (Off / Low / Medium / High / Custom) and debug views: Reflections, HitShare, Fallback, ExtraRays and
+  Rays (each pixel's own ray, before reuse and every filter: shows the ray noise itself)
+
+URP only:
+* The composite **swaps** the hit share of URP Lit's reflection-probe reflection for the traced one
+  (`colour += envBRDF * (ssr.rgb - ssr.a * probe)`, probes sampled like URP Lit, scaled by URP's SSAO when it ran),
+  so probes and screen-space reflections never stack and misses keep exactly the probe reflection
+* Specular F0 and smoothness from each renderer's own URP Lit material (override draw)
+
+Post Processing v2 (original version): Hierarchical Z casting, temporal reprojection, median filtering, colour mip
+pyramid, raycast / resolve downsampling, multi-bounce reprojection, specular elongation, contact hardening.
 
 # Requirements
-* Works only with deferred rendering
 * Compute shader capable video card
-* Unity 6 (6000.x) with HDRP 17.x for the HDRP version
-* [Unity Post Processing v2](https://github.com/Unity-Technologies/PostProcessing) (built-in pipeline version only)
+* URP: Unity 6 with URP 17 (Render Graph). Normals texture (the feature requests it), depth texture
+* HDRP: Unity 6 with HDRP 17, Lit Shader Mode `Deferred Only` (the pass reads the normal buffer), MSAA off
+* Built-in: deferred rendering and [Post Processing v2](https://github.com/Unity-Technologies/PostProcessing)
 
-Two implementations ship in this package:
+Each implementation compiles only when its pipeline package is installed (`SR_URP`, `SR_HDRP`, `SR_PPV2` version defines);
+the pipeline's shaders carry `PackageRequirements`, so the package has no hard dependency on any of them.
 
 | Pipeline | Entry point | Rendering hook |
 | --- | --- | --- |
+| URP 17 (Render Graph) | `StochasticReflectionsFeature` renderer feature | after opaques |
+| HDRP 17 | `StochasticReflectionsVolume` volume override | `StochasticReflectionsPass` custom pass |
 | Post Processing v2 / built-in | `StochasticReflections` effect in a PPv2 profile | PPv2 renderer |
-| HDRP 17.5 (Unity 6) | `StochasticReflectionsVolume` volume override | `StochasticReflectionsPass` custom pass |
 
 # Installation
 In a unity project go to your `Packages` folder. Open `manifest.json` and add into the dependencies the following line: 
@@ -49,76 +77,57 @@ In a unity project go to your `Packages` folder. Open `manifest.json` and add in
 "com.simeonradivoev.stochastic-reflections": "https://github.com/simeonradivoev/ComputeStochasticReflections.git"
 ```
 
-It should look something like this:
+# Usage (URP Render Graph / Unity 6)
+Add **Stochastic Reflections Feature** to your Universal Renderer asset and pick a quality. Shaders and the compute
+shader are found in `Resources` when the feature is created.
 
-```
-{
-    "dependencies": {
-        "com.unity.ugui": "1.0.0",
-        "com.unity.modules.ui": "1.0.0",
-        "com.simeonradivoev.stochastic-reflections": "https://github.com/simeonradivoev/ComputeStochasticReflections.git",
-    } 
-}
-```
+* Materials need URP Lit's properties (`_BaseMap`, `_BaseColor`, `_Metallic` / `_MetallicGlossMap`, `_SpecColor` /
+  `_SpecGlossMap`, `_Smoothness`) for the spec override; others come out rough and get no rays.
+* The composite rebuilds each pixel's probe reflection from that F0 / smoothness and the normals texture, so both must
+  describe the surface the colour pass shaded. A shader that changes them in its forward pass (wetness, for example)
+  must make the same change in its DepthNormals pass, or the probe shows under the traced reflection.
+* Objects drawn by the GPU Resident Drawer are left out of the spec and transparent-mask override draws (Unity ignores
+  override shaders for them), so they get no rays and no transparent mask.
+* `previousFrameColor` needs TAA; without it (Scene view, paused Game view) this frame's colour is used.
+  `StochasticReflectionsFeature.UsedPreviousFrameColor` says whether the last Game frame used it.
+* Any texture attached next to the camera's depth uses that depth's MSAA sample count, so MSAA is supported.
+
+# Usage (HDRP 17 / Unity 6)
+The HDRP version is a `CustomPass` plus a `VolumeComponent`. `StochasticReflectionsHDRP.compute` turns HDRP's depth,
+normal buffer (normal + roughness) and colour into the shared compute's inputs; specular F0 comes from each opaque's
+HDRP Lit material (`_BaseColor`, `_Metallic`, `_MaskMap` with the metallic remap, specular-colour mode) through an
+override draw, or a dielectric 0.04 with **Specular From Materials** off.
+
+Setup:
+
+1. On the HDRP asset set **Lit Shader Mode** to `Deferred Only` and disable **MSAA**.
+2. Disable **Screen Space Reflection** on the HDRP asset, otherwise both effects stack.
+3. Add a `Custom Pass Volume` (Global, Injection Point `Before Transparent`) with the `Stochastic Reflections` pass.
+4. Add a global `Volume` and override **Post-processing > Stochastic Screen Space Reflections (HDRP)**. Tick its
+   **Enabled** checkbox: the effect is off until a volume turns it on.
+
+Both objects can be created at once with `GameObject > Rendering > Stochastic Reflections (HDRP)`.
+`Tools > Rendering > Validate Stochastic Reflections (HDRP) Setup` checks the HDRP asset settings.
+
+Notes:
+
+* **The reflection is added on top of HDRP's lighting.** HDRP has no separable reflection buffer, so unlike URP its
+  probe and sky reflections are not swapped out where the rays hit: both show there. Lower **Intensity** if that is
+  too strong.
+* Objects drawn by the GPU Resident Drawer are left out of the material F0 draw (Unity ignores override shaders for
+  them) and keep the dielectric F0 0.04; their smoothness still comes from the normal buffer.
+* **Previous Frame Color** reads HDRP's TAA history: it needs TAA on the camera (`Anti-aliasing` = Temporal
+  Anti-aliasing) and works on Game cameras only; otherwise this frame's colour is used. Transparents are masked out of
+  it like in URP (the pass draws their coverage after the reflections ran). `StochasticReflectionsPass.UsedPreviousFrameColor`
+  says whether the last Game frame used it.
+* The history is per camera; it resets on a camera jump (`historyResetDistance`) or a quality change.
+* Single-pass instanced XR is not supported (the pass reads slice 0 of HDRP's texture-array buffers).
+* Use the volume's **Enabled** checkbox to turn the effect off. The **Active** checkbox of the component in a profile
+  is not a `VolumeParameter`, so it is not blended into the volume stack.
 
 # Usage (Post Processing v2)
 Just add a new effect in a post processing profile under `Custom/Stochastic Screen Space Reflections`
 For VR use the test branch called `StereoRendering`. It currently only supports multi pass rendering.
-
-# Usage (HDRP 17.5 / Unity 6)
-The HDRP version is implemented as a `CustomPass` plus a `VolumeComponent`, and it composites the
-reflections additively on top of the scene color. HDRP has no separable reflection buffer, so if you
-want HDRP's own screen space reflections to be replaced, turn them off.
-
-Setup:
-
-1. On the HDRP asset (or the HDRP Global Settings) set **Lit Shader Mode** to `Deferred Only`. The pass
-   reads the HDRP normal buffer, which only exists in the deferred path.
-2. Disable **MSAA** on the HDRP asset. The pass is skipped on cameras that render with MSAA.
-3. Disable **Screen Space Reflection** on the HDRP asset, otherwise both effects stack.
-4. Add a `Custom Pass Volume` with these settings:
-   * Mode: `Global` (or `Local` with a collider)
-   * Injection Point: `Before Transparent`
-   * Custom Passes: `Stochastic Reflections`
-5. Add a global `Volume` and override **Post-processing > Stochastic Screen Space Reflections (HDRP)**.
-   Tick the volume's **Enabled** checkbox: the effect is off until a volume turns it on.
-
-Both objects can be created at once with `GameObject > Rendering > Stochastic Reflections (HDRP)`.
-`Tools > Rendering > Validate Stochastic Reflections (HDRP) Setup` checks the HDRP asset settings and
-reports problems.
-
-Notes:
-
-* Reflections are added on top of the scene color, so they are not occluded by HDRP's own reflection
-  pass. Set the volume `Intensity` (and `Use Fresnel`) if the result is too strong.
-* The normal buffer only stores the octahedral normal and the perceptual roughness, so the pass
-  assumes a dielectric specular color (F0 = 0.04) and full ambient occlusion.
-* Motion vectors are used for temporal reprojection. Temporal accumulation is disabled in the scene
-  view, previews and reflection cameras, and the history is reset when the camera changes or the
-  resolution changes.
-* The pass needs compute shader support and `SystemInfo.copyTextureSupport`. It silently returns
-  otherwise.
-* XR is not supported. The camera buffers are allocated as texture arrays, but the pass always samples
-  slice 0.
-* The depth pyramid stores the *nearest* surface of each tile: `max` of the source depths when the
-  project uses reversed Z (`UNITY_REVERSED_Z`, which HDRP does), `min` otherwise. Flipping that order
-  makes rays tunnel through geometry and produces false hits everywhere.
-* The median blur reads and writes two different textures. A group writes its 16x16 block while other
-  groups still read their own neighbourhood, so an in-place write produces block sized artifacts.
-* Use the volume's **Enabled** checkbox to turn the effect off. The **Active** checkbox of the component in
-  the profile is not a `VolumeParameter`, so it is not blended into the volume stack and the pass would
-  keep running with default values.
-
-Performance (HDRP, 1080p, deferred, MSAA off):
-
-* GPU cost added by the pass on an RTX 3080 10 GB, measured with `FrameTimingManager` at 1920x1080 by
-  comparing the effect enabled and disabled (40 samples per configuration, interleaved):
-  * Raycasting + resolve: ~0.44 ms at full resolution
-  * Median blur: ~0.07 ms (high quality)
-  * Temporal: below measurement noise (< 0.05 ms)
-  * **Total: ~0.5 ms at full resolution**
-* Raycast and resolve downsampled with the low quality blur the effect stays below the measurement noise
-  (< 0.1 ms) on the same machine.
 
 # References
 * Rewritten from [Xerxes1138](https://github.com/Xerxes1138/StochasticScreenSpaceReflection)
@@ -141,8 +150,8 @@ Performance (HDRP, 1080p, deferred, MSAA off):
 
 # Performance
 ## Post Processing v2 / built-in
-Tested on a GTX 1070 at 1080p. These are the numbers of the original built-in pipeline version; the
-HDRP numbers above were measured on newer hardware (RTX 3080 10 GB).
+Tested on a GTX 1070 at 1080p (the original built-in pipeline version). The URP / HDRP version has not been
+measured in this package yet.
 
 * Highest Quality, High Quality Blur
 	* Raycasting: 1.4 ms

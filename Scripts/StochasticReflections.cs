@@ -1,4 +1,5 @@
-﻿using System;
+#if SR_PPV2
+using System;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.PostProcessing;
@@ -652,3 +653,4 @@ namespace Trive.Rendering
 		}
 	}
 }
+#endif

@@ -1,3 +1,4 @@
+#if SR_HDRP
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -132,3 +133,4 @@ namespace Trive.Rendering.EditorTools
 		}
 	}
 }
+#endif

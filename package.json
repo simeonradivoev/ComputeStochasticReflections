@@ -1,6 +1,6 @@
 {
     "category": "PostProcessing/StochasticReflections",
-    "description": "Compute Stochastic Screen Space Reflections",
+    "description": "Compute Stochastic Screen Space Reflections for URP (Render Graph), HDRP and Post Processing v2",
     "keywords": [
         "post-processing",
         "image-effects",
@@ -13,16 +13,16 @@
         "url": "git@github.com:simeonradivoev/ComputeStochasticReflections.git"
     },
     "unity": "6000.0",
-    "version": "2.0.0",
+    "version": "3.0.0",
     "dependencies": {
-        "com.unity.postprocessing": "3.4.0",
-        "com.unity.render-pipelines.core": "17.5.0",
-        "com.unity.render-pipelines.high-definition": "17.5.0"
+        "com.unity.render-pipelines.core": "17.0.3"
     },
     "author": {
         "name": "Simeon Radivoev",
         "email": "simeonradivoev@gmail.com",
         "url": "https://simeonradivoev.com"
     },
-    "publishConfig": { "registry": "https://npm.pkg.github.com/@simeonradivoev" }
+    "publishConfig": {
+        "registry": "https://npm.pkg.github.com/@simeonradivoev"
+    }
 }

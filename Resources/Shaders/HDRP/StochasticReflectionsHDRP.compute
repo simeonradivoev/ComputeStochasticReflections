@@ -1,0 +1,68 @@
+// HDRP inputs of the shared stochastic reflections compute (Shaders/Common/StochasticReflections.compute), which reads plain
+// 2D textures: raw depth, world normals, specular F0 + smoothness and the lit colour. HDRP's camera buffers are texture
+// arrays when XR is supported on the platform (SR_INPUT_ARRAY, set by StochasticReflectionsPass from the buffer itself).
+//   CSDecode  depth copy; world normal and perceptual roughness from HDRP's normal buffer (octahedral 888 + roughness);
+//             F0 from the material override draw (StochasticSpecHDRP.shader, a = 1 where it drew) or a dielectric 0.04;
+//             colour copy.
+//   CSCopy    a plain 2D copy of one of HDRP's buffers (texel for texel, from the origin): last frame's TAA history and the
+//             transparent mask drawn at the depth buffer's size and dimension.
+
+#pragma kernel CSDecode
+#pragma kernel CSCopy
+#pragma multi_compile_local _ SR_INPUT_ARRAY
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Packing.hlsl"
+
+#if defined(SR_INPUT_ARRAY)
+#define SR_TEX(type, name) Texture2DArray<type> name
+#define SR_LOAD(name, px) name[uint3(px, 0)]
+#else
+#define SR_TEX(type, name) Texture2D<type> name
+#define SR_LOAD(name, px) name[px]
+#endif
+
+SR_TEX(float,  _SR_InDepth);
+SR_TEX(float4, _SR_InNormal);
+SR_TEX(float4, _SR_InColor);
+SR_TEX(float4, _SR_InSpec);
+SR_TEX(float4, _SR_CopyIn);
+RWTexture2D<float4> _SR_CopyOut;
+
+RWTexture2D<float>  _SR_DepthOut;
+RWTexture2D<float4> _SR_NormalsOut;
+RWTexture2D<float4> _SR_SpecOut;
+RWTexture2D<float4> _SR_ColorCopyOut;
+
+uint2 _SR_DecodeSize;
+float _SR_UseSpecDraw;
+
+[numthreads(8, 8, 1)]
+void CSDecode(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= _SR_DecodeSize)) return;
+    uint2 px = id.xy;
+    _SR_DepthOut[px] = SR_LOAD(_SR_InDepth, px);
+
+    float4 nb = SR_LOAD(_SR_InNormal, px);
+    float2 oct = Unpack888ToFloat2(nb.rgb);
+    float3 n = UnpackNormalOctQuadEncode(oct * 2.0 - 1.0);
+    _SR_NormalsOut[px] = float4(n, 0.0);
+
+    float3 f0 = 0.04;
+    if (_SR_UseSpecDraw > 0.5)
+    {
+        float4 s = SR_LOAD(_SR_InSpec, px);
+        if (s.a > 0.5) f0 = s.rgb;
+    }
+    _SR_SpecOut[px] = float4(f0, saturate(1.0 - nb.a));
+
+    _SR_ColorCopyOut[px] = SR_LOAD(_SR_InColor, px);
+}
+
+[numthreads(8, 8, 1)]
+void CSCopy(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= _SR_DecodeSize)) return;
+    _SR_CopyOut[id.xy] = SR_LOAD(_SR_CopyIn, id.xy);
+}

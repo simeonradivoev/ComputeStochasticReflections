@@ -1,109 +1,135 @@
+// Composite of StochasticReflectionsPass (HDRP). HDRP has no separable reflection buffer, so the traced reflection is added
+// on top of what HDRP already lit:  colour += envBRDF * ssr.rgb, where ssr (premultiplied, a = hit share) comes from the
+// shared compute. HDRP's own reflection probes and sky stay under it: where rays hit, both show (turn HDRP's SSR off,
+// lower the intensity if the probes double up). Reads only the pass's own copies (exact camera size), by pixel.
 Shader "Hidden/Stochastic SSR (HDRP)"
 {
 	HLSLINCLUDE
-
 	#pragma target 4.5
-
 	#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
-	#include "Packages/com.simeonradivoev.stochastic-reflections/Resources/Shaders/HDRP/StochasticSSRCommon.hlsl"
 
-	Texture2D<half4> _SRReflectionBuffer;
-	Texture2D<half4> _SRRayCast;
+	Texture2D<float>  _SRC_Depth;
+	Texture2D<float4> _SRC_Normals;
+	Texture2D<float4> _SRC_Spec;
+	Texture2D<float4> _SRC_Color;
+	Texture2D<float4> _SRC_Result;          // resolve res, premultiplied (a = hit share)
+	SamplerState sampler_LinearClamp;
 
-	float _SRIntensity;
-	int _SRDebugPass;
-	int _SRUseFresnel;
+	float4 _SRC_ScreenSize;                 // w, h, 1/w, 1/h
+	float4 _SRC_ResultSize;
+	float4 _SRC_ZParams;                    // eye depth = 1 / (z * raw + w)
+	float4x4 _SRC_InvVP;
+	float3 _SRC_CamPos;
+	float  _SRC_Intensity;
+	float  _SRC_MaxRoughness;
+	float  _SRC_Debug;                      // 0 none, 1 reflections, 2 hit share, 3 fallback, 4 extra rays
 
-	struct Attributes
-	{
-		uint vertexID : SV_VertexID;
-	};
-
-	struct Varyings
-	{
-		float4 positionCS : SV_POSITION;
-		float2 uv : TEXCOORD0;
-	};
+	struct Attributes { uint vertexID : SV_VertexID; };
+	struct Varyings { float4 positionCS : SV_POSITION; };
 
 	Varyings Vert(Attributes input)
 	{
-		Varyings output;
-		output.positionCS = GetFullScreenTriangleVertexPosition(input.vertexID);
-		output.uv = GetFullScreenTriangleTexCoord(input.vertexID);
-		return output;
+		Varyings o;
+		o.positionCS = GetFullScreenTriangleVertexPosition(input.vertexID);
+		return o;
 	}
 
+	float Lin(float raw) { return 1.0 / (_SRC_ZParams.z * raw + _SRC_ZParams.w); }
+
+	bool IsSky(float raw)
+	{
+	#if UNITY_REVERSED_Z
+		return raw <= 1e-7;
+	#else
+		return raw >= 1.0 - 1e-7;
+	#endif
+	}
+
+	float3 WorldPos(float2 uv, float raw)
+	{
+	#if !UNITY_REVERSED_Z
+		raw = raw * 2.0 - 1.0;
+	#endif
+		float4 cs = float4(uv * 2.0 - 1.0, raw, 1.0);
+	#if UNITY_UV_STARTS_AT_TOP
+		cs.y = -cs.y;
+	#endif
+		float4 ws = mul(_SRC_InvVP, cs);
+		return ws.xyz / ws.w;
+	}
+
+	// depth-aware 4-tap upsample of the (possibly half-res) result
+	float4 Upsample(float2 uv, float z)
+	{
+		float2 p = uv * _SRC_ResultSize.xy - 0.5;
+		float2 base = floor(p);
+		float2 f = p - base;
+		float4 acc = 0; float wsum = 0;
+		int2 fullMax = (int2)_SRC_ScreenSize.xy - 1;
+		[unroll] for (int j = 0; j < 4; j++)
+		{
+			float2 o = float2(j & 1, j >> 1);
+			float2 tuv = (base + o + 0.5) * _SRC_ResultSize.zw;
+			float bw = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
+			float zi = Lin(_SRC_Depth[clamp((int2)(tuv * _SRC_ScreenSize.xy), 0, fullMax)]);
+			float w = (bw + 1e-3) * exp(-abs(zi - z) / (z * 0.03 + 0.02));
+			acc += _SRC_Result.SampleLevel(sampler_LinearClamp, tuv, 0) * w;
+			wsum += w;
+		}
+		return acc / max(wsum, 1e-5);
+	}
+
+	// split-sum specular environment BRDF approximation (same as the URP composite)
+	float3 EnvBrdf(float4 spec, float3 n, float3 v)
+	{
+		float smooth = spec.a;
+		float pr = 1.0 - smooth;
+		float rough = max(pr * pr, 0.002);
+		float nv = saturate(dot(n, v));
+		float reflectivity = max(spec.r, max(spec.g, spec.b));
+		float fresnel = pow(1.0 - nv, 4.0);
+		float grazing = saturate(smooth + reflectivity);
+		return lerp(spec.rgb, grazing.xxx, fresnel) / (rough * rough + 1.0);
+	}
+
+	float4 FragComposite(Varyings input) : SV_Target
+	{
+		int2 px = (int2)input.positionCS.xy;
+		float2 uv = (px + 0.5) * _SRC_ScreenSize.zw;
+		float4 src = _SRC_Color[px];
+		float raw = _SRC_Depth[px];
+		bool debug = _SRC_Debug > 0.5;
+		if (IsSky(raw)) return debug && _SRC_Debug < 2.5 ? float4(0, 0, 0, 1) : src;
+		float z = Lin(raw);
+		float3 n = _SRC_Normals[px].xyz;
+		n = dot(n, n) > 1e-4 ? normalize(n) : float3(0, 1, 0);
+		float3 v = normalize(_SRC_CamPos - WorldPos(uv, raw));
+		float4 spec = _SRC_Spec[px];
+		float pr = 1.0 - spec.a;
+
+		// traced surfaces fade out over the last 0.1 of roughness
+		float traced = saturate((_SRC_MaxRoughness - pr) / 0.1) * _SRC_Intensity;
+		float4 ssr = traced > 0.0 ? Upsample(uv, z) * traced : 0.0;
+
+		if (_SRC_Debug > 3.5) return float4(ssr.rgb, 1);   // extra rays (the spatial pass drew them)
+		if (_SRC_Debug > 2.5) return src;
+		if (_SRC_Debug > 1.5) return float4(ssr.aaa, 1);
+		if (debug) return float4(ssr.rgb, 1);
+		float3 o = src.rgb + EnvBrdf(spec, n, v) * ssr.rgb;
+		return float4(o.r >= 0.0 ? min(o.r, 6e4) : 0.0, o.g >= 0.0 ? min(o.g, 6e4) : 0.0, o.b >= 0.0 ? min(o.b, 6e4) : 0.0, src.a);
+	}
 	ENDHLSL
 
 	SubShader
 	{
-		ZTest Always Cull Off ZWrite Off
-
-		// Copies the camera color buffer into a mip mapped texture so the resolve can sample it
-		// with a mip bias and so it can be read while the reflections are composited back.
-		Pass
-		{
-			Name "COPY"
-
-			HLSLPROGRAM
-			#pragma vertex Vert
-			#pragma fragment FragCopy
-
-			half4 FragCopy(Varyings input) : SV_Target
-			{
-				return _SRSceneColorSource.SampleLevel(sampler_linear_clamp, float3(input.uv, _SRSliceIndex), 0);
-			}
-			ENDHLSL
-		}
+		ZTest Always Cull Off ZWrite Off Blend Off
 
 		Pass
 		{
 			Name "COMBINE"
-
 			HLSLPROGRAM
 			#pragma vertex Vert
-			#pragma fragment FragCombine
-
-			float4 FragCombine(Varyings input) : SV_Target
-			{
-				float2 uv = input.uv;
-
-				half4 sceneColor = _SRSceneColor.SampleLevel(sampler_linear_clamp, uv, 0);
-				half4 reflection = _SRReflectionBuffer.SampleLevel(sampler_linear_clamp, uv, 0);
-
-				float rawDepth = SR_GetRawDepth(uv);
-				float3 viewPos = SR_GetViewPosition(uv, rawDepth);
-
-				float4 normalAndRoughness = SR_GetNormalAndRoughness(uv);
-				float3 viewNormal = SR_GetViewNormal(normalAndRoughness.xyz);
-
-				// The reflection mask is stored in the alpha channel of the resolved reflections.
-				float mask = reflection.a * reflection.a * _SRIntensity;
-
-				// HDRP does not expose the specular color, so a dielectric F0 is assumed.
-				float3 V = normalize(-viewPos);
-				float NdotV = saturate(dot(viewNormal, V));
-				float3 fresnel = 0.04 + (1.0 - 0.04) * pow(1.0 - NdotV, 5.0);
-				if (_SRUseFresnel == 0)
-					fresnel = 1.0;
-
-				float3 result = reflection.rgb * fresnel;
-
-				if (_SRDebugPass == 0)
-					sceneColor.rgb += result * mask;
-				else if (_SRDebugPass == 1)
-					sceneColor.rgb = result * mask;
-				else if (_SRDebugPass == 2)
-					sceneColor.rgb = mask.xxx;
-				else if (_SRDebugPass == 3)
-					sceneColor.rgb = _SRRayCast.SampleLevel(sampler_point_clamp, uv, 0).rgb;
-				else if (_SRDebugPass == 4)
-					sceneColor.rgb = reflection.rgb;
-				else if (_SRDebugPass == 5)
-					sceneColor.rgb = _SRDepthPyramid.SampleLevel(sampler_point_clamp, uv, 2).xxx;
-
-				return sceneColor;
-			}
+			#pragma fragment FragComposite
 			ENDHLSL
 		}
 	}
