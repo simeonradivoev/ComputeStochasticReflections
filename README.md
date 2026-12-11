@@ -28,8 +28,7 @@ URP and HDRP:
   * **Interleaved gradient**: held still, values turned per frame. Least noise, but its diagonal lattice shows
   * **White**: per pixel and frame hash, for comparison
 
-  The noise stands still while the temporal pass is off. The textures' generators are in `Tools~` (Python with numpy
-  and Pillow; the filter-adapted one also needs numba)
+  The noise stands still while the temporal pass is off
 * Ratio-estimator resolve that reuses 4 or 8 neighbours' rays per pixel, the pattern turned per pixel (fixed over frames)
 * Colour pyramid built with a 1-3-3-1 filter (each level read as a UAV of the one above), read with a cubic B-spline
   at one fractional mip per pixel, sized by the reflection cone at the hit distance the temporal pass averaged.
